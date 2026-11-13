@@ -103,16 +103,26 @@ class ShareReceiverActivity : ComponentActivity() {
                 }
                 errorMessage = null
 
-                when (val result = app.backgroundMediaRouter.fetch(url, RequestHeaders())) {
+                when (val result = app.downloadRouter.fetch(url, RequestHeaders())) {
                     is RouteResult.Fetched -> {
                         fetchResult = result.result
                         if (request == null) {
+                            val detectedSource = when {
+                                url.contains("youtube.com", ignoreCase = true) || url.contains("youtu.be", ignoreCase = true) -> "YouTube"
+                                url.contains("instagram.com", ignoreCase = true) -> "Instagram"
+                                url.contains("tiktok.com", ignoreCase = true) -> "TikTok"
+                                url.contains("twitter.com", ignoreCase = true) || url.contains("x.com", ignoreCase = true) -> "X"
+                                url.contains("reddit.com", ignoreCase = true) -> "Reddit"
+                                url.contains("vimeo.com", ignoreCase = true) -> "Vimeo"
+                                url.contains("soundcloud.com", ignoreCase = true) -> "SoundCloud"
+                                else -> "Browser"
+                            }
                             request = DetectedMediaRequest(
                                 url = url,
                                 headers = RequestHeaders(),
                                 videoTitle = result.result.pageTitle,
                                 thumbnailUrl = result.result.thumbnailUrl,
-                                sourceAppLabel = if (url.contains("youtube") || url.contains("youtu.be")) "YouTube" else "Browser"
+                                sourceAppLabel = detectedSource,
                             )
                         }
                     }
@@ -123,10 +133,10 @@ class ShareReceiverActivity : ComponentActivity() {
             }
 
             VideoDownloaderTheme(darkTheme = settings.darkThemeEnabled) {
-                QuickDownloadPopup(
+                QuickDownloadSheet(
                     fetchResult = fetchResult,
-                    request = request,
                     errorMessage = errorMessage,
+                    sourceLabel = request?.sourceAppLabel?.let { "from $it" },
                     onDownload = { selectedStream ->
                         lifecycleScope.launch {
                             val result = fetchResult ?: return@launch
@@ -163,17 +173,19 @@ class ShareReceiverActivity : ComponentActivity() {
                             } else {
                                 startService(serviceIntent)
                             }
+                            android.widget.Toast.makeText(this@ShareReceiverActivity, "Added to downloads", android.widget.Toast.LENGTH_SHORT).show()
                             finish()
                         }
                     },
-                    onMoreOptions = {
+                    onMoreOptions = { quickTab ->
                         val result = fetchResult
                         if (result != null) {
                             val fetchId = System.currentTimeMillis().toString()
                             app.fetchResultCache[fetchId] = result
-                            val mainIntent = Intent(this, MainActivity::class.java).apply {
+                            val mainIntent = Intent(this@ShareReceiverActivity, MainActivity::class.java).apply {
                                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                                 putExtra("open_fetch_id", fetchId)
+                                putExtra("selected_tab", if (quickTab == QuickTab.AUDIO) "audio" else "video")
                             }
                             startActivity(mainIntent)
                         }
@@ -186,7 +198,8 @@ class ShareReceiverActivity : ComponentActivity() {
     }
 
     private fun extractUrl(text: String): String? {
-        val regex = Regex("""https?://[^\s]+""")
-        return regex.find(text)?.value
+        val regex = Regex("""https?://[^\s<>"]+""")
+        val raw = regex.find(text)?.value ?: return null
+        return raw.trimEnd('.', ',', ';', ')', ']', '}')
     }
 }

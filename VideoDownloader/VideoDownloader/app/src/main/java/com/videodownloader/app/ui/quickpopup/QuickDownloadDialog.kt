@@ -46,15 +46,20 @@ enum class QuickTab { VIDEO, AUDIO }
 fun QuickDownloadSheet(
     fetchResult: FetchResult?,
     errorMessage: String?,
+    sourceLabel: String? = null,
     onDownload: (StreamFormat) -> Unit,
     onMoreOptions: (QuickTab) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var activeTab by remember { mutableStateOf(QuickTab.VIDEO) }
 
-    // Video streams (Mix streams >= 360p, sorted by resolution descending)
+    // Video streams (Mix streams or VideoOnly streams >= 360p, sorted by resolution descending)
     val videoStreams = remember(fetchResult) {
-        val streams = fetchResult?.mixStreams.orEmpty()
+        val streams = when {
+            !fetchResult?.mixStreams.isNullOrEmpty() -> fetchResult?.mixStreams.orEmpty()
+            !fetchResult?.videoOnlyStreams.isNullOrEmpty() -> fetchResult?.videoOnlyStreams.orEmpty()
+            else -> emptyList()
+        }
         val above360 = streams.filter { it.effectiveResolutionPx >= 360 }
         if (above360.isNotEmpty()) above360 else streams
     }
@@ -90,6 +95,30 @@ fun QuickDownloadSheet(
 
     var selectedVideo by remember(videoStreams) { mutableStateOf(videoStreams.firstOrNull()) }
     var selectedAudio by remember(audioStreams) { mutableStateOf(audioStreams.firstOrNull()) }
+
+    // If there are no video streams but audio streams exist, default to AUDIO tab
+    LaunchedEffect(videoStreams, audioStreams) {
+        if (videoStreams.isEmpty() && audioStreams.isNotEmpty()) {
+            activeTab = QuickTab.AUDIO
+        }
+    }
+
+    val displaySource = sourceLabel?.takeIf { it.isNotBlank() } ?: remember(fetchResult?.sourceUrl) {
+        val url = fetchResult?.sourceUrl.orEmpty()
+        when {
+            url.contains("youtube.com", ignoreCase = true) || url.contains("youtu.be", ignoreCase = true) -> "from YouTube"
+            url.contains("instagram.com", ignoreCase = true) -> "from Instagram"
+            url.contains("tiktok.com", ignoreCase = true) -> "from TikTok"
+            url.contains("twitter.com", ignoreCase = true) || url.contains("x.com", ignoreCase = true) -> "from X"
+            url.contains("reddit.com", ignoreCase = true) -> "from Reddit"
+            url.contains("vimeo.com", ignoreCase = true) -> "from Vimeo"
+            url.contains("soundcloud.com", ignoreCase = true) -> "from SoundCloud"
+            else -> {
+                val host = runCatching { android.net.Uri.parse(url).host }.getOrNull()
+                if (!host.isNullOrBlank()) "from $host" else "from Shared Link"
+            }
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -170,7 +199,7 @@ fun QuickDownloadSheet(
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "from YouTube",
+                        text = displaySource,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

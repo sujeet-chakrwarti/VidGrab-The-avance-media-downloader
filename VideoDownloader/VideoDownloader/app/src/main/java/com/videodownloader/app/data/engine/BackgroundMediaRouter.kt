@@ -94,6 +94,9 @@ class BackgroundMediaRouter(
         headers: RequestHeaders,
         kind: SniffedKind? = null,
     ): RouteResult {
+        if (downloadRouter != null) {
+            return downloadRouter.fetch(url, headers)
+        }
         // 1. url contains .m3u8/.mpd parse with n_m3u8dl_re ----> if failed fallback to yt-dlp
         if (kind?.isManifest == true || containsManifest(url)) {
             return parseManifest(url, headers)
