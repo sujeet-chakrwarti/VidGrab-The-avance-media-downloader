@@ -39,6 +39,7 @@ import com.videodownloader.app.ui.home.HomeScreen
 import com.videodownloader.app.ui.navigation.Screen
 import com.videodownloader.app.ui.settings.AppsToMonitorScreen
 import com.videodownloader.app.ui.settings.SettingsScreen
+import com.videodownloader.app.ui.settings.UpdatesScreen
 import com.videodownloader.app.ui.theme.VideoDownloaderTheme
 import com.videodownloader.app.util.currentApp
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -342,6 +343,11 @@ private fun AppScaffold(
                             launchSingleTop = true
                         }
                     },
+                    onOpenUpdates = {
+                        navController.navigate(Screen.Updates.route) {
+                            launchSingleTop = true
+                        }
+                    },
                     onPickFolder = onPickFolder,
                 )
             }
@@ -362,6 +368,10 @@ private fun AppScaffold(
 
             composable(Screen.AppsToMonitor.route) {
                 AppsToMonitorScreen(onBack = { navController.popBackStack() })
+            }
+
+            composable(Screen.Updates.route) {
+                UpdatesScreen(onBack = { navController.popBackStack() })
             }
         }
 

@@ -44,6 +44,7 @@ import com.videodownloader.app.util.currentApp
 fun SettingsScreen(
     onOpenAppsToMonitor: () -> Unit,
     onPickFolder: () -> Unit = {},
+    onOpenUpdates: () -> Unit = {},
 ) {
     val app = currentApp()
     val context = LocalContext.current
@@ -387,6 +388,27 @@ fun SettingsScreen(
                         }
                         runCatching { context.startActivity(intent) }
                     },
+                    trailing = {
+                        Icon(
+                            Icons.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
+                )
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 12.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                )
+
+                // Row: Updates
+                SettingsRow(
+                    icon = Icons.Filled.SystemUpdate,
+                    title = "Updates",
+                    subtitle = "Update yt-dlp, NewPipe, N_m3u8DL-RE & App",
+                    onClick = onOpenUpdates,
                     trailing = {
                         Icon(
                             Icons.Filled.KeyboardArrowRight,
