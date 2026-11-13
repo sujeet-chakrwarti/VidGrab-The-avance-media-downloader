@@ -1,0 +1,173 @@
+package com.videodownloader.app.data.engine
+
+import android.content.Context
+import com.videodownloader.app.data.model.RequestHeaders
+import com.videodownloader.app.data.model.StreamFormat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.util.regex.Pattern
+
+/**
+ * Wraps N_m3u8DL-RE's Bionic-linked binary, vendored at
+ * app/src/main/jniLibs/<abi>/libnm3u8dlre.so (see §2.2 — jniLibs naming is required so
+ * the APK installer extracts it with the exec bit set; it's a rename, not a real .so).
+ *
+ * Invoked via ProcessBuilder from a background coroutine; progress is parsed from stdout.
+ * The exact stdout format should be re-verified against the binary version you vendor —
+ * N_m3u8DL-RE prints a live progress line like:
+ *   "Vid 00:00:32/00:01:00 12.3MB/23.4MB 12.34MBps"
+ */
+class N3u8DlEngine(private val appContext: Context) {
+
+    private val binaryPath: String
+        get() = File(appContext.applicationInfo.nativeLibraryDir, "libnm3u8dlre.so").absolutePath
+
+    private val progressPattern: Pattern =
+        Pattern.compile("""(\d+\.?\d*)MB/(\d+\.?\d*)MB\s+(\d+\.?\d*)MBps""")
+
+    suspend fun probeManifest(url: String, headers: RequestHeaders): RouteResult = withContext(Dispatchers.IO) {
+        // N_m3u8DL-RE can list variants with `--only-parse-manifest` style flags; the
+        // returned variant list gets mapped into StreamFormat the same way YtDlpEngine
+        // does. Left as a structural stub pending the exact CLI flags of the pinned build.
+        try {
+            val ffmpegBinaryPath = File(appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so").absolutePath
+            val args = mutableListOf(binaryPath, url, "--auto-select", "--skip-download", "--ffmpeg-binary-path", ffmpegBinaryPath)
+            headers.toHeaderMap().forEach { (k, v) -> args += listOf("-H", "$k: $v") }
+            val process = ProcessBuilder(args).redirectErrorStream(true).start()
+            val output = process.inputStream.bufferedReader().readText()
+            val exitCode = process.waitFor()
+
+            if (exitCode != 0) {
+                return@withContext RouteResult.ExtractorError("N_m3u8DL-RE exited with code $exitCode")
+            }
+
+            val videoOnly = mutableListOf<StreamFormat>()
+            val audioOnly = mutableListOf<StreamFormat>()
+            val subtitles = mutableListOf<com.videodownloader.app.data.model.SubtitleTrack>()
+
+            val vidRegex = Regex("(?i)(?:vid).*\\b(\\d+)x(\\d+)\\b")
+            val resRegex = Regex("\\b(\\d+)x(\\d+)\\b")
+            val kbpsRegex = Regex("(?i)\\b(\\d+(?:\\.\\d+)?(?:k|M)bps)\\b")
+
+            var streamIndex = 0
+            output.lines().forEach { line ->
+                val trLine = line.trim()
+                if (trLine.isEmpty()) return@forEach
+
+                if (vidRegex.containsMatchIn(trLine) || (trLine.contains("Vid") || resRegex.containsMatchIn(trLine))) {
+                    val match = resRegex.find(trLine)
+                    val height = match?.groupValues?.get(2)?.toIntOrNull() ?: 0
+                    videoOnly.add(
+                        StreamFormat(
+                            id = "vid_${streamIndex++}",
+                            kind = com.videodownloader.app.data.model.StreamKind.VIDEO_ONLY,
+                            qualityLabel = match?.value ?: "Video",
+                            codec = "-", 
+                            container = "mp4",
+                            estimatedSizeBytes = null,
+                            effectiveResolutionPx = height,
+                            directUrl = url,
+                            isAdaptiveManifest = true
+                        )
+                    )
+                } else if (trLine.contains("Aud") || kbpsRegex.containsMatchIn(trLine)) {
+                    val match = kbpsRegex.find(trLine)
+                    audioOnly.add(
+                        StreamFormat(
+                            id = "aud_${streamIndex++}",
+                            kind = com.videodownloader.app.data.model.StreamKind.AUDIO_ONLY,
+                            qualityLabel = match?.value ?: "Audio",
+                            codec = "-", 
+                            container = "m4a",
+                            estimatedSizeBytes = null,
+                            effectiveResolutionPx = 0,
+                            directUrl = url,
+                            isAdaptiveManifest = true
+                        )
+                    )
+                } else if (trLine.contains("Sub")) {
+                    subtitles.add(
+                        com.videodownloader.app.data.model.SubtitleTrack(
+                            languageCode = "und",
+                            languageLabel = trLine.split("\\s+".toRegex()).lastOrNull() ?: "Subtitle",
+                            isAutoGenerated = false,
+                            url = url
+                        )
+                    )
+                }
+            }
+
+            if (videoOnly.isEmpty() && audioOnly.isEmpty() && subtitles.isEmpty()) {
+                return@withContext RouteResult.EmptyFormatList
+            }
+
+            RouteResult.Fetched(
+                com.videodownloader.app.data.model.FetchResult(
+                    sourceUrl = url,
+                    pageTitle = null,
+                    thumbnailUrl = null,
+                    mixStreams = emptyList(),
+                    videoOnlyStreams = videoOnly,
+                    audioOnlyStreams = audioOnly,
+                    subtitles = subtitles,
+                    headers = headers,
+                )
+            )
+        } catch (e: Exception) {
+            RouteResult.ExtractorError(e.message ?: e.toString())
+        }
+    }
+
+    suspend fun download(
+        stream: StreamFormat,
+        headers: RequestHeaders,
+        outputDir: String,
+        threadCount: Int,
+        onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+    ): EngineDownloadResult = withContext(Dispatchers.IO) {
+        try {
+            val ffmpegBinaryPath = File(appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so").absolutePath
+            val args = mutableListOf(
+                binaryPath, stream.directUrl,
+                "--thread-count", threadCount.toString(), // §4.7 feeds N_m3u8DL-RE --thread-count
+                "--save-dir", outputDir,
+                "--save-name", stream.id,
+                "--ffmpeg-binary-path", ffmpegBinaryPath
+            )
+            headers.toHeaderMap().forEach { (k, v) -> args += listOf("-H", "$k: $v") }
+
+            val process = ProcessBuilder(args).redirectErrorStream(true).start()
+            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val matcher = progressPattern.matcher(line ?: "")
+                    if (matcher.find()) {
+                        val done = matcher.group(1)?.toFloatOrNull() ?: 0f
+                        val total = matcher.group(2)?.toFloatOrNull() ?: 1f
+                        val speedMBps = matcher.group(3)?.toFloatOrNull() ?: 0f
+                        val percent = ((done / total) * 100).toInt().coerceIn(0, 100)
+                        onProgress(percent, (speedMBps * 1024 * 1024).toLong(), null)
+                    }
+                }
+            }
+            val exitCode = process.waitFor()
+            if (exitCode == 0) {
+                val dir = File(outputDir)
+                val outFiles = dir.listFiles { _, name -> name.startsWith(stream.id) }
+                val actualOutFile = outFiles?.maxByOrNull { it.lastModified() }
+                if (actualOutFile != null) {
+                    EngineDownloadResult.Success(actualOutFile.absolutePath)
+                } else {
+                    EngineDownloadResult.Failure("Output file not found in $outputDir")
+                }
+            } else {
+                EngineDownloadResult.Failure("N_m3u8DL-RE exited with code $exitCode")
+            }
+        } catch (e: Exception) {
+            EngineDownloadResult.Failure(e.message ?: e.toString())
+        }
+    }
+}

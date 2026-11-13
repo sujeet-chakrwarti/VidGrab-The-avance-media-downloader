@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<title>Fetch Results</title>
+<script src="834b24c9-dbbb-43ad-87d8-b09fd6825dbe"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<style>/* cyrillic-ext */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko70yyygA.woff2) format('woff2');
+  unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+/* vietnamese */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko50yyygA.woff2) format('woff2');
+  unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB;
+}
+/* latin-ext */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko40yyygA.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+/* latin */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("3a213749-6174-41b3-898f-8b6ff75c2efd") format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+/* cyrillic-ext */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko70yyygA.woff2) format('woff2');
+  unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+/* vietnamese */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko50yyygA.woff2) format('woff2');
+  unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB;
+}
+/* latin-ext */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko40yyygA.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+/* latin */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("3a213749-6174-41b3-898f-8b6ff75c2efd") format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+/* cyrillic-ext */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko70yyygA.woff2) format('woff2');
+  unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+/* vietnamese */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko50yyygA.woff2) format('woff2');
+  unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB;
+}
+/* latin-ext */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko40yyygA.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+/* latin */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("3a213749-6174-41b3-898f-8b6ff75c2efd") format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+/* cyrillic-ext */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko70yyygA.woff2) format('woff2');
+  unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+/* vietnamese */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko50yyygA.woff2) format('woff2');
+  unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB;
+}
+/* latin-ext */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url(https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko40yyygA.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+/* latin */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("3a213749-6174-41b3-898f-8b6ff75c2efd") format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+</style>
+<style>
+body{margin:0}
+a{color:inherit}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="position:relative;width:360px;height:800px;box-sizing:border-box;overflow:hidden;background:#F7F6FB;color:#14121F;font-family:'Plus Jakarta Sans',system-ui,sans-serif;display:flex;flex-direction:column">
+
+<header style="display:flex;align-items:center;gap:12px;padding:24px 16px 8px">
+<a href="Main.dc.html" aria-label="Back" style="flex:none;display:flex;align-items:center;justify-content:center;width:44px;height:44px;box-sizing:border-box;border-radius:22px;background:#FFFFFF;border:1px solid #DCD9EA;color:#14121F;text-decoration:none"><svg width="20" height="20" sc-camel-view-box="0 0 24 24" fill="none" stroke="#14121F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m0 0l6-6m-6 6l6 6"></path></svg></a>
+<h1 style="margin:0;font-size:18px;line-height:24px;font-weight:700">Fetch Results</h1>
+</header>
+
+<main style="flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:12px;padding:4px 16px 120px">
+
+<section aria-label="Video preview" style="display:flex;align-items:center;gap:12px;padding:12px;border-radius:20px;background:#FFFFFF;border:1px solid #DCD9EA">
+<div aria-hidden="true" style="position:relative;flex:none;width:112px;height:63px;border-radius:14px;background:linear-gradient(135deg,#FF9A8B,#7A5CFF);display:flex;align-items:center;justify-content:center">
+<div style="width:28px;height:28px;border-radius:14px;background:rgba(255,255,255,0.92);display:flex;align-items:center;justify-content:center"><svg width="12" height="12" sc-camel-view-box="0 0 24 24" fill="#4A35E8" stroke="#4A35E8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4l13 8-13 8z"></path></svg></div>
+<span style="position:absolute;right:6px;bottom:5px;padding:0 6px;height:18px;border-radius:9px;background:rgba(20,18,31,0.78);color:#FFFFFF;font-size:10px;line-height:18px;font-weight:600">12:34</span>
+</div>
+<div style="flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:8px">
+<h2 style="margin:0;font-size:14px;line-height:20px;font-weight:700">How Modern Apps Are Designed in 2026</h2>
+<span style="display:flex;align-items:center;height:22px;padding:0 8px;border-radius:11px;background:#EFEDF7;color:#5E5A72;font-size:11px;line-height:14px;font-weight:600">YouTube</span>
+</div>
+</section>
+
+<section aria-label="Mix (Audio + Video)" style="display:flex;flex-direction:column;gap:8px;padding:0 12px 12px;border-radius:20px;background:#FFFFFF;border:1px solid #DCD9EA">
+<button type="button" aria-expanded="true" style="display:flex;align-items:center;gap:12px;height:56px;padding:0;border:0;background:transparent;text-align:left;cursor:pointer;color:#14121F">
+<span aria-hidden="true" style="flex:none;width:36px;height:36px;border-radius:18px;background:#E6E1FF;display:flex;align-items:center;justify-content:center"><svg width="18" height="18" sc-camel-view-box="0 0 24 24" fill="none" stroke="#4A35E8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5z"></path><path d="M3 13l9 5 9-5"></path></svg></span>
+<span style="font-size:15px;line-height:20px;font-weight:600">Mix (Audio + Video)</span>
+<span style="display:flex;align-items:center;height:20px;padding:0 7px;border-radius:10px;background:#EFEDF7;color:#5E5A72;font-size:11px;line-height:14px;font-weight:600">3</span>
+<span style="flex:1"></span>
+<svg width="20" height="20" sc-camel-view-box="0 0 24 24" fill="none" stroke="#5E5A72" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"></path></svg>
+</button>
+<sc-for list="{{ rows }}" as="r" hint-placeholder-count="3">
+<button type="button" role="radio" aria-checked="{{ r.on }}" sc-camel-on-click="{{ r.pick }}" style="{{ r.rowStyle }}">
+<span aria-hidden="true" style="{{ r.radioStyle }}">
+<sc-if value="{{ r.on }}" hint-placeholder-val="{{ false }}">
+<span style="width:10px;height:10px;border-radius:5px;background:#5B47FF"></span>
+</sc-if>
+</span>
+<span style="flex:1;min-width:0;display:flex;flex-direction:column;gap:3px">
+<span style="display:flex;align-items:center;gap:8px">
+<span style="font-size:16px;line-height:22px;font-weight:700">{{ r.q }}</span>
+<sc-if value="{{ r.best }}" hint-placeholder-val="{{ false }}">
+<span style="display:flex;align-items:center;height:20px;padding:0 8px;border-radius:10px;background:#DDF5EA;color:#127A52;font-size:11px;line-height:14px;font-weight:600">Best</span>
+</sc-if>
+</span>
+<span style="display:flex;align-items:center;gap:6px">
+<span style="font-size:12px;line-height:16px;font-weight:500;color:#5E5A72">{{ r.codec }}</span>
+<sc-if value="{{ r.merged }}" hint-placeholder-val="{{ false }}">
+<span style="display:flex;align-items:center;height:18px;padding:0 7px;border-radius:9px;background:{{ r.chipBg }};color:#4A35E8;font-size:10px;line-height:14px;font-weight:600">Auto-merged</span>
+</sc-if>
+</span>
+</span>
+<span style="flex:none;font-size:13px;line-height:18px;font-weight:600">{{ r.size }}</span>
+</button>
+</sc-for>
+</section>
+
+<section aria-label="Video" style="padding:0 12px 12px;border-radius:20px;background:#FFFFFF;border:1px solid #DCD9EA">
+<button type="button" aria-expanded="false" style="display:flex;align-items:center;gap:12px;width:100%;height:56px;padding:0;border:0;background:transparent;text-align:left;cursor:pointer;color:#14121F;opacity:0.4">
+<span aria-hidden="true" style="flex:none;width:36px;height:36px;border-radius:18px;background:#E6E1FF;display:flex;align-items:center;justify-content:center"><svg width="18" height="18" sc-camel-view-box="0 0 24 24" fill="none" stroke="#4A35E8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"></rect><path d="M10 9l5 3-5 3z"></path></svg></span>
+<span style="font-size:15px;line-height:20px;font-weight:600">Video</span>
+<span style="display:flex;align-items:center;height:20px;padding:0 7px;border-radius:10px;background:#EFEDF7;color:#5E5A72;font-size:11px;line-height:14px;font-weight:600">5</span>
+<span style="flex:1"></span>
+<svg width="20" height="20" sc-camel-view-box="0 0 24 24" fill="none" stroke="#5E5A72" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+</button>
+<p style="margin:0;font-size:12px;line-height:16px;font-weight:500;color:#5E5A72">Mixed stream selected — choosing here replaces it.</p>
+</section>
+
+<section aria-label="Audio" style="padding:0 12px 12px;border-radius:20px;background:#FFFFFF;border:1px solid #DCD9EA">
+<button type="button" aria-expanded="false" style="display:flex;align-items:center;gap:12px;width:100%;height:56px;padding:0;border:0;background:transparent;text-align:left;cursor:pointer;color:#14121F;opacity:0.4">
+<span aria-hidden="true" style="flex:none;width:36px;height:36px;border-radius:18px;background:#E6E1FF;display:flex;align-items:center;justify-content:center"><svg width="18" height="18" sc-camel-view-box="0 0 24 24" fill="none" stroke="#4A35E8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="17" cy="16" r="3"></circle></svg></span>
+<span style="font-size:15px;line-height:20px;font-weight:600">Audio</span>
+<span style="display:flex;align-items:center;height:20px;padding:0 7px;border-radius:10px;background:#EFEDF7;color:#5E5A72;font-size:11px;line-height:14px;font-weight:600">4</span>
+<span style="flex:1"></span>
+<svg width="20" height="20" sc-camel-view-box="0 0 24 24" fill="none" stroke="#5E5A72" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+</button>
+<p style="margin:0;font-size:12px;line-height:16px;font-weight:500;color:#5E5A72">Mixed stream selected — choosing here replaces it.</p>
+</section>
+
+<section aria-label="Subtitles" style="padding:0 12px;border-radius:20px;background:#FFFFFF;border:1px solid #DCD9EA">
+<button type="button" aria-expanded="false" style="display:flex;align-items:center;gap:12px;width:100%;height:56px;padding:0;border:0;background:transparent;text-align:left;cursor:pointer;color:#14121F">
+<span aria-hidden="true" style="flex:none;width:36px;height:36px;border-radius:18px;background:#E6E1FF;display:flex;align-items:center;justify-content:center"><svg width="18" height="18" sc-camel-view-box="0 0 24 24" fill="none" stroke="#4A35E8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"></rect><path d="M7 11h4M13 11h4M7 15h2M12 15h5"></path></svg></span>
+<span style="font-size:15px;line-height:20px;font-weight:600">Subtitles</span>
+<span style="display:flex;align-items:center;height:20px;padding:0 7px;border-radius:10px;background:#EFEDF7;color:#5E5A72;font-size:11px;line-height:14px;font-weight:600">6</span>
+<span style="flex:1"></span>
+<span style="font-size:12px;line-height:16px;font-weight:500;color:#5E5A72">None</span>
+<svg width="20" height="20" sc-camel-view-box="0 0 24 24" fill="none" stroke="#5E5A72" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+</button>
+</section>
+
+<label style="display:flex;align-items:center;gap:12px;height:56px;box-sizing:border-box;padding:0 16px;border-radius:20px;background:#FFFFFF;border:1px solid #DCD9EA;font-size:15px;line-height:20px;font-weight:600;cursor:pointer"><input type="checkbox" id="chapters" style="flex:none;width:22px;height:22px;margin:0;accent-color:#5B47FF">Include Chapters</label>
+<label style="display:flex;align-items:center;gap:12px;height:56px;box-sizing:border-box;padding:0 16px;border-radius:20px;background:#FFFFFF;border:1px solid #DCD9EA;font-size:15px;line-height:20px;font-weight:600;cursor:pointer"><input type="checkbox" id="thumb" style="flex:none;width:22px;height:22px;margin:0;accent-color:#5B47FF">Include Thumbnail</label>
+</main>
+
+<div style="position:absolute;left:0;right:0;bottom:0;display:flex;flex-direction:column;align-items:center;gap:8px;padding:12px 16px 20px;background:#FFFFFF;box-shadow:0 -4px 16px rgba(20,18,31,0.08)">
+<span style="font-size:12px;line-height:16px;font-weight:500;color:#5E5A72">{{ summary }}</span>
+<a href="Downloads.dc.html" style="align-self:stretch;display:flex;align-items:center;justify-content:center;gap:8px;height:56px;border-radius:28px;background:linear-gradient(135deg,#6A4DFF,#2B6FE0);color:#FFFFFF;text-decoration:none;font-size:16px;line-height:22px;font-weight:600"><svg width="20" height="20" sc-camel-view-box="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 20h16"></path></svg>Download</a>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script="" data-props="{&quot;$preview&quot;:{&quot;width&quot;:360,&quot;height&quot;:800}}">
+class Component extends DCLogic {
+  renderVals() {
+    const st = this.state || {};
+    const sel = typeof st.sel === 'number' ? st.sel : 0;
+    const data = [
+      { q: '1080p', codec: 'MP4 · H.264', size: '~245 MB', best: true, merged: true },
+      { q: '720p', codec: 'MP4 · H.264', size: '~132 MB', best: false, merged: true },
+      { q: '360p', codec: 'MP4 · H.264 · AAC', size: '~41 MB', best: false, merged: false }
+    ];
+    const rows = data.map((d, i) => {
+      const on = i === sel;
+      return Object.assign({}, d, {
+        on,
+        rowStyle: 'display:flex;align-items:center;gap:12px;width:100%;height:64px;box-sizing:border-box;padding:0 12px;border-radius:16px;text-align:left;cursor:pointer;font-family:inherit;color:#14121F;background:' + (on ? '#E6E1FF' : '#EFEDF7') + ';border:1.5px solid ' + (on ? '#5B47FF' : 'transparent'),
+        radioStyle: 'flex:none;width:22px;height:22px;box-sizing:border-box;border-radius:11px;display:flex;align-items:center;justify-content:center;border:2px solid ' + (on ? '#5B47FF' : '#5E5A72'),
+        chipBg: on ? '#FFFFFF' : '#E6E1FF',
+        pick: () => this.setState({ sel: i })
+      });
+    });
+    const d = data[sel];
+    return { rows, summary: d.q + ' · MP4 · ' + d.size };
+  }
+}
+</script>
+
+
+</body></html>
