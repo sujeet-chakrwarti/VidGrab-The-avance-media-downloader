@@ -1,7 +1,9 @@
 package com.videodownloader.app.ui.settings
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -10,6 +12,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -24,10 +28,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.videodownloader.app.ui.components.PillChip
 import com.videodownloader.app.util.SimpleViewModelFactory
 import com.videodownloader.app.util.currentApp
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -64,7 +70,7 @@ fun UpdatesScreen(
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                     ) {
                         Icon(
-                            Icons.Filled.ArrowBack,
+                            Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back",
                             tint = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.size(20.dp),
@@ -186,9 +192,11 @@ fun UpdatesScreen(
                     item = state.ytDlp,
                     icon = Icons.Filled.Terminal,
                     accentColor = Color(0xFF5B47FF),
-                    onAction = { viewModel.updateYtDlp() },
-                    actionLabel = if (state.ytDlp.status is ComponentUpdateStatus.Updating) "Updating..." else "Update yt-dlp",
-                    onViewRelease = null
+                    onCheck = { viewModel.checkYtDlpUpdate() },
+                    onDownload = { viewModel.downloadYtDlpUpdate() },
+                    onRestartApp = { restartApp(context) },
+                    onInstallApk = null,
+                    onViewRelease = null,
                 )
             }
 
@@ -198,8 +206,13 @@ fun UpdatesScreen(
                     item = state.newPipe,
                     icon = Icons.Filled.FlashOn,
                     accentColor = Color(0xFFE65100),
-                    onAction = { viewModel.checkNewPipeUpdate() },
-                    actionLabel = if (state.newPipe.status is ComponentUpdateStatus.Checking) "Checking..." else "Check Update",
+                    onCheck = { viewModel.checkNewPipeUpdate() },
+                    onDownload = {
+                        val ver = state.newPipe.latestVersion ?: "v0.27.1"
+                        viewModel.downloadNewPipeUpdate(ver)
+                    },
+                    onRestartApp = { restartApp(context) },
+                    onInstallApk = null,
                     onViewRelease = (state.newPipe.status as? ComponentUpdateStatus.UpdateAvailable)?.releaseUrl?.let { url ->
                         {
                             runCatching {
@@ -216,8 +229,13 @@ fun UpdatesScreen(
                     item = state.nm3u8dlRe,
                     icon = Icons.Filled.Layers,
                     accentColor = Color(0xFF00897B),
-                    onAction = { viewModel.checkNm3u8dlReUpdate() },
-                    actionLabel = if (state.nm3u8dlRe.status is ComponentUpdateStatus.Checking) "Checking..." else "Check Update",
+                    onCheck = { viewModel.checkNm3u8dlReUpdate() },
+                    onDownload = {
+                        val ver = state.nm3u8dlRe.latestVersion ?: "v0.6.0-beta"
+                        viewModel.downloadNm3u8dlReUpdate(ver)
+                    },
+                    onRestartApp = { restartApp(context) },
+                    onInstallApk = null,
                     onViewRelease = (state.nm3u8dlRe.status as? ComponentUpdateStatus.UpdateAvailable)?.releaseUrl?.let { url ->
                         {
                             runCatching {
@@ -234,8 +252,13 @@ fun UpdatesScreen(
                     item = state.app,
                     icon = Icons.Filled.Android,
                     accentColor = Color(0xFF1FB57A),
-                    onAction = { viewModel.checkAppUpdate() },
-                    actionLabel = if (state.app.status is ComponentUpdateStatus.Checking) "Checking..." else "Check for Updates",
+                    onCheck = { viewModel.checkAppUpdate() },
+                    onDownload = {
+                        val ver = state.app.latestVersion ?: "v1.0.1"
+                        viewModel.downloadAppUpdate(ver)
+                    },
+                    onRestartApp = null,
+                    onInstallApk = { apkFile -> installApk(context, apkFile) },
                     onViewRelease = null
                 )
             }
@@ -248,8 +271,10 @@ private fun ComponentUpdateCard(
     item: ComponentUpdateItem,
     icon: ImageVector,
     accentColor: Color,
-    onAction: () -> Unit,
-    actionLabel: String,
+    onCheck: () -> Unit,
+    onDownload: () -> Unit,
+    onRestartApp: (() -> Unit)?,
+    onInstallApk: ((File) -> Unit)?,
     onViewRelease: (() -> Unit)? = null,
 ) {
     Surface(
@@ -315,10 +340,9 @@ private fun ComponentUpdateCard(
                 )
             }
 
-            // Status Banner if not Idle
+            // Status Banner
             when (val s = item.status) {
-                is ComponentUpdateStatus.Checking,
-                is ComponentUpdateStatus.Updating -> {
+                is ComponentUpdateStatus.Checking -> {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
@@ -335,9 +359,103 @@ private fun ComponentUpdateCard(
                                 color = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = if (s is ComponentUpdateStatus.Updating) "Updating binary from channel..." else "Checking upstream releases...",
+                                text = "Checking upstream releases...",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+
+                is ComponentUpdateStatus.Downloading -> {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = s.message,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            if (s.progressPercent >= 0) {
+                                LinearProgressIndicator(
+                                    progress = { s.progressPercent / 100f },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(2.dp)),
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is ComponentUpdateStatus.Downloaded -> {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF1FB57A).copy(alpha = 0.15f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.CheckCircle,
+                                contentDescription = null,
+                                tint = Color(0xFF1FB57A),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = s.message,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFF128757),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                is ComponentUpdateStatus.ReadyToInstall -> {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF1FB57A).copy(alpha = 0.15f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.CheckCircle,
+                                contentDescription = null,
+                                tint = Color(0xFF1FB57A),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = s.message,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFF128757),
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
                     }
@@ -364,33 +482,6 @@ private fun ComponentUpdateCard(
                                 text = s.message,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color(0xFF128757)
-                            )
-                        }
-                    }
-                }
-
-                is ComponentUpdateStatus.Updated -> {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFF1FB57A).copy(alpha = 0.15f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                Icons.Filled.CheckCircle,
-                                contentDescription = null,
-                                tint = Color(0xFF1FB57A),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = s.message,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFF128757),
-                                fontWeight = FontWeight.SemiBold
                             )
                         }
                     }
@@ -460,7 +551,8 @@ private fun ComponentUpdateCard(
                     }
                 }
 
-                ComponentUpdateStatus.Idle -> Unit
+                ComponentUpdateStatus.Idle,
+                is ComponentUpdateStatus.Updated -> Unit
             }
 
             // Action row
@@ -475,7 +567,7 @@ private fun ComponentUpdateCard(
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Icon(
-                            Icons.Filled.OpenInNew,
+                            Icons.AutoMirrored.Filled.OpenInNew,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp)
                         )
@@ -485,43 +577,172 @@ private fun ComponentUpdateCard(
                     Spacer(Modifier.width(8.dp))
                 }
 
-                val isLoading = item.status is ComponentUpdateStatus.Checking || item.status is ComponentUpdateStatus.Updating
-                OutlinedButton(
-                    onClick = onAction,
-                    enabled = !isLoading,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-                ) {
-                    if (isLoading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(Modifier.width(8.dp))
-                    } else if (item.canDirectUpdate) {
-                        Icon(
-                            Icons.Filled.CloudDownload,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                    } else {
-                        Icon(
-                            Icons.Filled.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
+                // Dynamic buttons based on status:
+                when (val s = item.status) {
+                    is ComponentUpdateStatus.UpdateAvailable -> {
+                        // Show "Download" button
+                        Button(
+                            onClick = onDownload,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF5B47FF),
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Download",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
-                    Text(
-                        text = actionLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
+
+                    is ComponentUpdateStatus.Downloading -> {
+                        // Disabled downloading button
+                        OutlinedButton(
+                            onClick = {},
+                            enabled = false,
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Downloading...",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+
+                    is ComponentUpdateStatus.Downloaded -> {
+                        // Show "Restart App to Apply Update" button for libraries/engines
+                        Button(
+                            onClick = { onRestartApp?.invoke() },
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF1FB57A),
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.RestartAlt,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Restart App to Apply",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    is ComponentUpdateStatus.ReadyToInstall -> {
+                        // Show "Install" button for the App
+                        Button(
+                            onClick = { onInstallApk?.invoke(s.apkFile) },
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF1FB57A),
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.InstallMobile,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Install",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    is ComponentUpdateStatus.Checking -> {
+                        OutlinedButton(
+                            onClick = {},
+                            enabled = false,
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Checking...")
+                        }
+                    }
+
+                    else -> {
+                        // Idle, UpToDate, or Error -> "Check Update"
+                        OutlinedButton(
+                            onClick = onCheck,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Check Update",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+private fun restartApp(context: Context) {
+    val pm = context.packageManager
+    val intent = pm.getLaunchIntentForPackage(context.packageName)?.apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+    }
+    if (intent != null) {
+        context.startActivity(intent)
+        Runtime.getRuntime().exit(0)
+    }
+}
+
+private fun installApk(context: Context, apkFile: File) {
+    try {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            apkFile
+        )
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        Toast.makeText(context, "Could not open installer: ${e.message}", Toast.LENGTH_LONG).show()
     }
 }

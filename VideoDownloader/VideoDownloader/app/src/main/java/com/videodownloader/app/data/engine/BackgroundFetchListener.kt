@@ -123,6 +123,27 @@ class BackgroundFetchListener(
                         selectedIndex = 0,
                     )
 
+                    // Show top popup notification card over the monitored app matching design/image/Detected notification.png
+                    val popupIntent = Intent(context, ShareReceiverActivity::class.java).apply {
+                        action = Intent.ACTION_VIEW
+                        putExtra(EXTRA_DETECTION_ID, detectionId)
+                        putExtra("url", url)
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    }
+
+                    try {
+                        val options = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            android.app.ActivityOptions.makeBasic().apply {
+                                pendingIntentBackgroundActivityStartMode =
+                                    android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                            }.toBundle()
+                        } else null
+                        context.startActivity(popupIntent, options)
+                        Log.i(TAG, "Launched top popup notification for detection: $detectionId")
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Popup launch failed (notification remains in status bar): ${e.message}")
+                    }
+
                     Log.i(TAG, "Detection successfully processed: ${result.pageTitle ?: url} — " +
                             "${qualities.size} streams available")
                 }

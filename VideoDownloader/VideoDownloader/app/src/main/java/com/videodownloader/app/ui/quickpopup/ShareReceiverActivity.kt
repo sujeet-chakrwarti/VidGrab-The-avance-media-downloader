@@ -14,6 +14,7 @@ import com.videodownloader.app.data.model.DownloadItem
 import com.videodownloader.app.data.model.DownloadStatus
 import com.videodownloader.app.data.model.FetchResult
 import com.videodownloader.app.data.model.RequestHeaders
+import com.videodownloader.app.data.model.StreamFormat
 import com.videodownloader.app.data.model.StreamKind
 import com.videodownloader.app.data.model.StreamSelection
 import com.videodownloader.app.data.notification.DetectionRegistry
@@ -133,67 +134,101 @@ class ShareReceiverActivity : ComponentActivity() {
             }
 
             VideoDownloaderTheme(darkTheme = settings.darkThemeEnabled) {
-                QuickDownloadSheet(
-                    fetchResult = fetchResult,
-                    errorMessage = errorMessage,
-                    sourceLabel = request?.sourceAppLabel?.let { "from $it" },
-                    onDownload = { selectedStream ->
-                        lifecycleScope.launch {
-                            val result = fetchResult ?: return@launch
-                            val realStream = if (selectedStream.id.startsWith("popup_audio_") || selectedStream.id.startsWith("quick_audio_")) {
-                                selectedStream.copy(
-                                    id = selectedStream.id.removePrefix("popup_audio_").removePrefix("quick_audio_")
-                                )
-                            } else {
-                                selectedStream
+                val isDetection = detectionId != null || intent?.action != Intent.ACTION_SEND
+                if (isDetection) {
+                    QuickDownloadPopup(
+                        fetchResult = fetchResult,
+                        request = request,
+                        errorMessage = errorMessage,
+                        onDownload = { selectedStream ->
+                            handleDownloadStream(selectedStream, fetchResult, app)
+                        },
+                        onMoreOptions = {
+                            val result = fetchResult
+                            if (result != null) {
+                                val fetchId = System.currentTimeMillis().toString()
+                                app.fetchResultCache[fetchId] = result
+                                val mainIntent = Intent(this@ShareReceiverActivity, MainActivity::class.java).apply {
+                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                    putExtra("open_fetch_id", fetchId)
+                                }
+                                startActivity(mainIntent)
                             }
-
-                            val selection = if (realStream.kind == StreamKind.AUDIO_ONLY) {
-                                StreamSelection(mix = null, video = null, audio = listOf(realStream))
-                            } else {
-                                StreamSelection(mix = realStream)
-                            }
-
-                            val item = DownloadItem(
-                                id = UUID.randomUUID().toString(),
-                                title = result.pageTitle ?: result.sourceUrl,
-                                thumbnailUrl = result.thumbnailUrl,
-                                sourceUrl = result.sourceUrl,
-                                selection = selection,
-                                headers = RequestHeaders(),
-                                status = DownloadStatus.QUEUED,
-                            )
-                            app.downloadRepository.upsert(item)
-
-                            val serviceIntent = Intent(this@ShareReceiverActivity, DownloadForegroundService::class.java).apply {
-                                action = DownloadForegroundService.ACTION_START_QUEUE
-                            }
-                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                                startForegroundService(serviceIntent)
-                            } else {
-                                startService(serviceIntent)
-                            }
-                            android.widget.Toast.makeText(this@ShareReceiverActivity, "Added to downloads", android.widget.Toast.LENGTH_SHORT).show()
                             finish()
-                        }
-                    },
-                    onMoreOptions = { quickTab ->
-                        val result = fetchResult
-                        if (result != null) {
-                            val fetchId = System.currentTimeMillis().toString()
-                            app.fetchResultCache[fetchId] = result
-                            val mainIntent = Intent(this@ShareReceiverActivity, MainActivity::class.java).apply {
-                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                                putExtra("open_fetch_id", fetchId)
-                                putExtra("selected_tab", if (quickTab == QuickTab.AUDIO) "audio" else "video")
+                        },
+                        onDismiss = { finish() },
+                    )
+                } else {
+                    QuickDownloadSheet(
+                        fetchResult = fetchResult,
+                        errorMessage = errorMessage,
+                        sourceLabel = request?.sourceAppLabel?.let { "from $it" },
+                        onDownload = { selectedStream ->
+                            handleDownloadStream(selectedStream, fetchResult, app)
+                        },
+                        onMoreOptions = { quickTab ->
+                            val result = fetchResult
+                            if (result != null) {
+                                val fetchId = System.currentTimeMillis().toString()
+                                app.fetchResultCache[fetchId] = result
+                                val mainIntent = Intent(this@ShareReceiverActivity, MainActivity::class.java).apply {
+                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                    putExtra("open_fetch_id", fetchId)
+                                    putExtra("selected_tab", if (quickTab == QuickTab.AUDIO) "audio" else "video")
+                                }
+                                startActivity(mainIntent)
                             }
-                            startActivity(mainIntent)
-                        }
-                        finish()
-                    },
-                    onDismiss = { finish() },
-                )
+                            finish()
+                        },
+                        onDismiss = { finish() },
+                    )
+                }
             }
+        }
+    }
+
+    private fun handleDownloadStream(
+        selectedStream: StreamFormat,
+        fetchResult: FetchResult?,
+        app: VideoDownloaderApp,
+    ) {
+        lifecycleScope.launch {
+            val result = fetchResult ?: return@launch
+            val realStream = if (selectedStream.id.startsWith("popup_audio_") || selectedStream.id.startsWith("quick_audio_")) {
+                selectedStream.copy(
+                    id = selectedStream.id.removePrefix("popup_audio_").removePrefix("quick_audio_")
+                )
+            } else {
+                selectedStream
+            }
+
+            val selection = if (realStream.kind == StreamKind.AUDIO_ONLY) {
+                StreamSelection(mix = null, video = null, audio = listOf(realStream))
+            } else {
+                StreamSelection(mix = realStream)
+            }
+
+            val item = DownloadItem(
+                id = UUID.randomUUID().toString(),
+                title = result.pageTitle ?: result.sourceUrl,
+                thumbnailUrl = result.thumbnailUrl,
+                sourceUrl = result.sourceUrl,
+                selection = selection,
+                headers = RequestHeaders(),
+                status = DownloadStatus.QUEUED,
+            )
+            app.downloadRepository.upsert(item)
+
+            val serviceIntent = Intent(this@ShareReceiverActivity, DownloadForegroundService::class.java).apply {
+                action = DownloadForegroundService.ACTION_START_QUEUE
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+            android.widget.Toast.makeText(this@ShareReceiverActivity, "Added to downloads", android.widget.Toast.LENGTH_SHORT).show()
+            finish()
         }
     }
 

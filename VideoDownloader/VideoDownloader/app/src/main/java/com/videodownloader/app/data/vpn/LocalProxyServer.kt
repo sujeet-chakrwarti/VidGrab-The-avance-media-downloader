@@ -154,6 +154,33 @@ class LocalProxyServer(
         private val MEDIA_CONTENT_TYPES = listOf(
             "video/", "application/vnd.apple.mpegurl", "application/dash+xml", "application/x-mpegurl"
         )
+
+        fun shouldBypassTlsMitm(hostname: String): Boolean {
+            val lower = hostname.lowercase()
+            return lower.contains("googlevideo.com") ||
+                    lower.contains("googleapis.com") ||
+                    lower.contains("youtube.com") ||
+                    lower.contains("youtu.be") ||
+                    lower.contains("ytimg.com") ||
+                    lower.contains("gvt1.com") ||
+                    lower.contains("google.com") ||
+                    lower.contains("gstatic.com") ||
+                    lower.contains("googleusercontent.com") ||
+                    lower.contains("doubleclick.net") ||
+                    lower.contains("instagram.com") ||
+                    lower.contains("cdninstagram.com") ||
+                    lower.contains("facebook.com") ||
+                    lower.contains("fbcdn.net") ||
+                    lower.contains("fb.watch") ||
+                    lower.contains("twitter.com") ||
+                    lower.contains("x.com") ||
+                    lower.contains("twimg.com") ||
+                    lower.contains("tiktok.com") ||
+                    lower.contains("tiktokcdn.com") ||
+                    lower.contains("byteoversea.com") ||
+                    lower.contains("netflix.com") ||
+                    lower.contains("nflxvideo.net")
+        }
     }
 
     suspend fun start() = withContext(Dispatchers.IO) {
@@ -223,6 +250,8 @@ class LocalProxyServer(
         // Connect to the real destination using a protected socket
         val upstreamSocket = Socket()
         vpnService.protect(upstreamSocket)
+        upstreamSocket.tcpNoDelay = true
+        clientSocket.tcpNoDelay = true
 
         try {
             upstreamSocket.connect(InetSocketAddress(hostname, port), 10_000)
@@ -241,6 +270,25 @@ class LocalProxyServer(
             clientOutput.flush()
         } catch (e: Exception) {
             runCatching { upstreamSocket.close() }
+            return
+        }
+
+        // Direct raw passthrough for domains that use certificate pinning or high-throughput CDN streaming
+        // (e.g. googlevideo.com, youtube.com, googleapis.com, instagram.com). Intercepting TLS on these domains
+        // triggers certificate pinning errors in apps and causes YouTube video playback to fail or stall.
+        if (shouldBypassTlsMitm(hostname)) {
+            Log.d(TAG, "Direct TLS passthrough for pinned/CDN host: $hostname")
+            try {
+                relayBidirectional(
+                    clientInput, clientOutput,
+                    upstreamSocket.getInputStream(), upstreamSocket.getOutputStream(),
+                    clientSocket = clientSocket, serverSocket = upstreamSocket
+                )
+            } catch (e: Exception) {
+                Log.d(TAG, "Passthrough finished for $hostname: ${e.message}")
+            } finally {
+                runCatching { upstreamSocket.close() }
+            }
             return
         }
 
@@ -463,29 +511,35 @@ class LocalProxyServer(
     private fun relayBidirectional(
         clientIn: InputStream, clientOut: OutputStream,
         serverIn: InputStream, serverOut: OutputStream,
+        clientSocket: Socket? = null, serverSocket: Socket? = null,
     ) {
-        val clientToServer = Thread {
+        val clientToServer = Thread({
             try {
-                val buf = ByteArray(BUFFER_SIZE)
+                val buf = ByteArray(32768)
                 var n: Int
                 while (clientIn.read(buf).also { n = it } > 0) {
                     serverOut.write(buf, 0, n)
                     serverOut.flush()
                 }
             } catch (_: Exception) {}
-        }
-        clientToServer.start()
+            finally {
+                runCatching { serverSocket?.shutdownOutput() ?: serverOut.close() }
+            }
+        }, "Proxy-ClientToServer").apply { isDaemon = true; start() }
 
         try {
-            val buf = ByteArray(BUFFER_SIZE)
+            val buf = ByteArray(32768)
             var n: Int
             while (serverIn.read(buf).also { n = it } > 0) {
                 clientOut.write(buf, 0, n)
                 clientOut.flush()
             }
         } catch (_: Exception) {}
+        finally {
+            runCatching { clientSocket?.shutdownOutput() ?: clientOut.close() }
+        }
 
-        clientToServer.join(3000)
+        try { clientToServer.join(2000) } catch (_: Exception) {}
     }
 
     private fun readLine(input: InputStream): String? {

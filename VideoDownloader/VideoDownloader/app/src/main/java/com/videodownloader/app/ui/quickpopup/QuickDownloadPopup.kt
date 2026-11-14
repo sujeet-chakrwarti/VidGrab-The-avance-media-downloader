@@ -1,10 +1,6 @@
 package com.videodownloader.app.ui.quickpopup
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -14,9 +10,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.SmartDisplay
-import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -33,6 +29,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import com.videodownloader.app.data.model.FetchResult
 import com.videodownloader.app.data.model.StreamFormat
@@ -40,18 +37,24 @@ import com.videodownloader.app.data.model.StreamKind
 import com.videodownloader.app.data.vpn.DetectedMediaRequest
 
 /**
- * Floating Top Popup Card matching the requested design:
- * design/image/Detected notification.png and design/unpacked_frames/Detected_notification.html:
+ * Floating Top Popup Card matching design/image/Detected notification.png and
+ * design/unpacked_frames/Detected_notification.html:
  *
- * - Floating top card with 24dp rounded corners, border #DCD9EA, padding 12dp
- * - Header row:
- *     • 40dp thumbnail with gradient (#FF9A8B to #7A5CFF) and 20dp play button (or video thumbnail)
+ * - Clean transparent background overlay (tap outside dismisses without dark dimming)
+ * - Floating top card with 24dp rounded corners, border #DCD9EA, padding 12dp, subtle drop shadow
+ * - Header row (40dp):
+ *     • 40dp thumbnail with gradient (#FF9A8B to #7A5CFF) and 20dp play button badge (or video thumbnail)
  *     • Purple dot #5B47FF, "Video detected in <Source>" #4A35E8, "· now" #66627C
  *     • Video title in 13sp bold #14121F
- *     • Close (X) circle button 32dp
- * - Quality selector pill (40dp): "Quality" #5E5A72, "<Selected Quality> ▾" #14121F
- * - Expanded dropdown (Image 1): List of stream options with highlighted selected option (#E6E1FF), checkmark, and size
- * - Collapsed action row (Image 2): "More Options" outlined button (#4A35E8) + "↓ Download" gradient button (#6A4DFF to #2B6FE0)
+ *     • Close (X) circle button 32dp (#EFEDF7 background)
+ * - Quality selector pill (40dp): SmartDisplay icon #4A35E8, "Quality" #5E5A72, "<Selected Quality> ▾" #14121F
+ * - Dropdown menu card (matching Detected notification, quality open.png):
+ *     • Floats over the action buttons with 20dp corners, 8dp elevation, 6dp padding
+ *     • Highlighted selected option (#E6E1FF) with checkmark #4A35E8 and metadata (e.g. "Best · ~48 MB")
+ *     • Clean rows for other resolutions (e.g. 720p, 360p) and audio-only
+ * - Action buttons row (40dp):
+ *     • "More Options" outlined button (#4A35E8)
+ *     • "Download" gradient button (#6A4DFF to #2B6FE0) with download icon and bold text
  */
 @Composable
 fun QuickDownloadPopup(
@@ -119,11 +122,11 @@ fun QuickDownloadPopup(
     var selectedFormat by remember(streamOptions) { mutableStateOf(streamOptions.firstOrNull()) }
     var isExpanded by remember { mutableStateOf(false) }
 
-    // Dim background scrim
+    // Clean background overlay (tap outside to dismiss)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.45f))
+            .background(Color.Transparent)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -137,6 +140,7 @@ fun QuickDownloadPopup(
                 .statusBarsPadding()
                 .padding(top = 8.dp, start = 8.dp, end = 8.dp)
                 .fillMaxWidth()
+                .animateContentSize()
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -145,14 +149,15 @@ fun QuickDownloadPopup(
             shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = Color.White),
             border = BorderStroke(1.dp, Color(0xFFDCD9EA)),
-            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
+            elevation = CardDefaults.cardElevation(defaultElevation = 12.dp)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(12.dp)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // ── Header Row ──
+                // ── Header Row (40dp) ──
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -176,7 +181,9 @@ fun QuickDownloadPopup(
                                 model = fetchResult?.thumbnailUrl,
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(10.dp))
                             )
                         }
                         // Play button badge
@@ -266,16 +273,16 @@ fun QuickDownloadPopup(
                 }
 
                 if (errorMessage != null) {
-                    Spacer(Modifier.height(8.dp))
                     Text(
                         text = errorMessage,
                         color = MaterialTheme.colorScheme.error,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
                     )
                 } else if (fetchResult == null) {
-                    Spacer(Modifier.height(12.dp))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -296,8 +303,6 @@ fun QuickDownloadPopup(
                         )
                     }
                 } else {
-                    Spacer(Modifier.height(8.dp))
-
                     // ── Quality Selector Pill (40dp) ──
                     Surface(
                         modifier = Modifier
@@ -335,7 +340,8 @@ fun QuickDownloadPopup(
 
                             val selectedLabel = selectedFormat?.let { format ->
                                 if (format.kind == StreamKind.AUDIO_ONLY || format.id.startsWith("popup_audio_")) {
-                                    "Audio · ${format.container.uppercase()}"
+                                    val container = format.container.uppercase()
+                                    "Audio only · $container"
                                 } else {
                                     "${cleanQualityLabel(format.qualityLabel)} · ${format.container.uppercase()}"
                                 }
@@ -359,166 +365,150 @@ fun QuickDownloadPopup(
                         }
                     }
 
-                    // ── Expanded Dropdown Menu (Image 1) ──
-                    AnimatedVisibility(
-                        visible = isExpanded,
-                        enter = fadeIn() + expandVertically(),
-                        exit = fadeOut() + shrinkVertically()
-                    ) {
-                        Column {
-                            Spacer(Modifier.height(6.dp))
-
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(20.dp),
-                                color = Color.White,
-                                border = BorderStroke(1.dp, Color(0xFFDCD9EA)),
-                                shadowElevation = 4.dp
+                    // ── Dropdown Menu or Action Buttons ──
+                    if (isExpanded) {
+                        // Expanded Dropdown List (matching Detected notification, quality open.png)
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(20.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, Color(0xFFDCD9EA)),
+                            shadowElevation = 8.dp
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(6.dp)
-                                ) {
-                                    streamOptions.forEachIndexed { index, format ->
-                                        val isSelected = format.id == selectedFormat?.id
-                                        val isAudio = format.kind == StreamKind.AUDIO_ONLY || format.id.startsWith("popup_audio_")
-                                        val isFirstVideo = !isAudio && index == 0
+                                streamOptions.forEachIndexed { index, format ->
+                                    val isSelected = format.id == selectedFormat?.id
+                                    val isAudio = format.kind == StreamKind.AUDIO_ONLY || format.id.startsWith("popup_audio_")
+                                    val isFirstVideo = !isAudio && index == 0
 
-                                        val title = if (isAudio) {
-                                            "Audio only · ${format.container.uppercase()}"
-                                        } else {
-                                            "${cleanQualityLabel(format.qualityLabel)} · ${format.container.uppercase()}"
-                                        }
+                                    val title = if (isAudio) {
+                                        "Audio only · ${format.container.uppercase()}"
+                                    } else {
+                                        "${cleanQualityLabel(format.qualityLabel)} · ${format.container.uppercase()}"
+                                    }
 
-                                        val subtitle = formatStreamSubtitle(
-                                            format = format,
-                                            isFirstVideo = isFirstVideo
-                                        )
+                                    val subtitle = formatStreamSubtitle(
+                                        format = format,
+                                        isFirstVideo = isFirstVideo
+                                    )
 
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(36.dp)
-                                                .clip(RoundedCornerShape(14.dp))
-                                                .background(if (isSelected) Color(0xFFE6E1FF) else Color.Transparent)
-                                                .clickable {
-                                                    selectedFormat = format
-                                                    isExpanded = false
-                                                }
-                                                .padding(horizontal = 12.dp),
-                                            contentAlignment = Alignment.CenterStart
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(36.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(if (isSelected) Color(0xFFE6E1FF) else Color.Transparent)
+                                            .clickable {
+                                                selectedFormat = format
+                                                isExpanded = false
+                                            }
+                                            .padding(horizontal = 12.dp),
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
+                                            Text(
+                                                text = title,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 13.sp,
+                                                color = Color(0xFF14121F)
+                                            )
+
+                                            Spacer(Modifier.weight(1f))
+
+                                            if (subtitle.isNotEmpty()) {
                                                 Text(
-                                                    text = title,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 13.sp,
-                                                    color = Color(0xFF14121F)
+                                                    text = subtitle,
+                                                    color = Color(0xFF5E5A72),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium
                                                 )
+                                            }
 
-                                                Spacer(Modifier.weight(1f))
-
-                                                if (subtitle.isNotEmpty()) {
-                                                    Text(
-                                                        text = subtitle,
-                                                        color = Color(0xFF5E5A72),
-                                                        fontSize = 12.sp,
-                                                        fontWeight = FontWeight.Medium
-                                                    )
-                                                }
-
-                                                if (isSelected) {
-                                                    Spacer(Modifier.width(8.dp))
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Check,
-                                                        contentDescription = "Selected",
-                                                        tint = Color(0xFF4A35E8),
-                                                        modifier = Modifier.size(16.dp)
-                                                    )
-                                                }
+                                            if (isSelected) {
+                                                Spacer(Modifier.width(8.dp))
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = "Selected",
+                                                    tint = Color(0xFF4A35E8),
+                                                    modifier = Modifier.size(16.dp)
+                                                )
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-
-                    // ── Collapsed Action Buttons (Image 2) ──
-                    AnimatedVisibility(
-                        visible = !isExpanded,
-                        enter = fadeIn() + expandVertically(),
-                        exit = fadeOut() + shrinkVertically()
-                    ) {
-                        Column {
-                            Spacer(Modifier.height(8.dp))
-
-                            Row(
+                    } else {
+                        // Collapsed Action Buttons Row (matching Detected notification.png)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(40.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            // More Options Outlined Button
+                            OutlinedButton(
+                                onClick = onMoreOptions,
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(40.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                                shape = RoundedCornerShape(20.dp),
+                                border = BorderStroke(1.dp, Color(0xFFDCD9EA)),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = Color.White,
+                                    contentColor = Color(0xFF4A35E8)
+                                ),
+                                contentPadding = PaddingValues(0.dp)
                             ) {
-                                // More Options Outlined Button
-                                OutlinedButton(
-                                    onClick = onMoreOptions,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight(),
-                                    shape = RoundedCornerShape(20.dp),
-                                    border = BorderStroke(1.dp, Color(0xFFDCD9EA)),
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        containerColor = Color.White,
-                                        contentColor = Color(0xFF4A35E8)
-                                    ),
-                                    contentPadding = PaddingValues(0.dp)
+                                Text(
+                                    text = "More Options",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = Color(0xFF4A35E8)
+                                )
+                            }
+
+                            // Download Solid Gradient Button
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            listOf(Color(0xFF6A4DFF), Color(0xFF2B6FE0))
+                                        )
+                                    )
+                                    .clickable {
+                                        selectedFormat?.let { onDownload(it) }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FileDownload,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = "More Options",
+                                        text = "Download",
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 13.sp,
-                                        color = Color(0xFF4A35E8)
+                                        color = Color.White
                                     )
-                                }
-
-                                // Download Solid Gradient Button
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(20.dp))
-                                        .background(
-                                            Brush.linearGradient(
-                                                listOf(Color(0xFF6A4DFF), Color(0xFF2B6FE0))
-                                            )
-                                        )
-                                        .clickable {
-                                            selectedFormat?.let { onDownload(it) }
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.ArrowDownward,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            text = "Download",
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 13.sp,
-                                            color = Color.White
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -546,8 +536,8 @@ private fun formatStreamSubtitle(format: StreamFormat, isFirstVideo: Boolean): S
         isFirstVideo && sizeStr != null -> "Best · $sizeStr"
         isFirstVideo -> "Best"
         sizeStr != null -> sizeStr
-        format.kind == StreamKind.AUDIO_ONLY -> {
-            val kbps = Regex("(\\d+)").find(format.qualityLabel)?.value?.let { "$it kbps" } ?: ""
+        format.kind == StreamKind.AUDIO_ONLY || format.id.startsWith("popup_audio_") -> {
+            val kbps = Regex("(\\d+)").find(format.qualityLabel)?.value?.let { "$it kbps" } ?: "128 kbps"
             if (sizeStr != null) "$kbps · $sizeStr" else kbps
         }
         else -> ""
