@@ -251,7 +251,9 @@ class LocalProxyServer(
         val upstreamSocket = Socket()
         vpnService.protect(upstreamSocket)
         upstreamSocket.tcpNoDelay = true
+        upstreamSocket.keepAlive = true
         clientSocket.tcpNoDelay = true
+        clientSocket.keepAlive = true
 
         try {
             upstreamSocket.connect(InetSocketAddress(hostname, port), 10_000)
@@ -515,7 +517,7 @@ class LocalProxyServer(
     ) {
         val clientToServer = Thread({
             try {
-                val buf = ByteArray(32768)
+                val buf = ByteArray(65536)
                 var n: Int
                 while (clientIn.read(buf).also { n = it } > 0) {
                     serverOut.write(buf, 0, n)
@@ -523,12 +525,12 @@ class LocalProxyServer(
                 }
             } catch (_: Exception) {}
             finally {
-                runCatching { serverSocket?.shutdownOutput() ?: serverOut.close() }
+                runCatching { serverSocket?.shutdownOutput() }
             }
-        }, "Proxy-ClientToServer").apply { isDaemon = true; start() }
+        }, "Proxy-C2S").apply { isDaemon = true; start() }
 
         try {
-            val buf = ByteArray(32768)
+            val buf = ByteArray(65536)
             var n: Int
             while (serverIn.read(buf).also { n = it } > 0) {
                 clientOut.write(buf, 0, n)
@@ -536,10 +538,10 @@ class LocalProxyServer(
             }
         } catch (_: Exception) {}
         finally {
-            runCatching { clientSocket?.shutdownOutput() ?: clientOut.close() }
+            runCatching { clientSocket?.shutdownOutput() }
         }
 
-        try { clientToServer.join(2000) } catch (_: Exception) {}
+        try { clientToServer.join() } catch (_: Exception) {}
     }
 
     private fun readLine(input: InputStream): String? {

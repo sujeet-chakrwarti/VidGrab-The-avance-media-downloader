@@ -145,6 +145,7 @@ object VideoDetectedNotification {
                 .setContentTitle(context.getString(R.string.video_detected_title))
                 .setContentText("Playing in $sourceApp: $videoTitle")
                 .setContentIntent(contentPendingIntent)
+                .setFullScreenIntent(contentPendingIntent, true)
                 .setCustomContentView(remoteViewsCollapsed)
                 .setCustomBigContentView(remoteViewsExpanded)
                 .setCustomHeadsUpContentView(remoteViewsExpanded)

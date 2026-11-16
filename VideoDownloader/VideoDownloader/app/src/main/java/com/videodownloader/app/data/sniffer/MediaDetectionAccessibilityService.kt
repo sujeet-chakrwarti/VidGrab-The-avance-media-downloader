@@ -1,6 +1,7 @@
 package com.videodownloader.app.data.sniffer
 
 import android.accessibilityservice.AccessibilityService
+import android.app.Notification
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -19,22 +20,55 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
 
 /**
- * Optional accessibility service to detect media playback and clicks in native apps
- * (e.g. YouTube, Instagram, Facebook, Twitter/X) where TLS MITM may be blocked
- * by certificate pinning.
+ * High-reliability accessibility service to detect media playback, active URLs in browsers (e.g. Chrome),
+ * and playing videos in native media apps (e.g. YouTube, Instagram, Facebook, Twitter/X).
  *
- * Scans UI events for:
- *  1. Direct video/manifest/post URLs in text or content descriptions.
- *  2. Video titles clicked or viewed in YouTube / YouTube Music, resolving them
- *     to canonical URLs via NewPipe / YouTube search.
+ * Scans:
+ *  1. Browser URL address bars (com.android.chrome:id/url_bar, etc.) for video URLs.
+ *  2. Playing media titles from native apps and media notifications.
+ *  3. Clicked video items in YouTube, resolving them to canonical URLs via NewPipe Extractor.
+ *  4. Direct media/manifest URLs in accessibility nodes and descriptions.
  */
 class MediaDetectionAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "MediaDetectA11y"
-        private const val DEBOUNCE_WINDOW_MS = 25_000L
+        private const val DEBOUNCE_WINDOW_MS = 20_000L
 
-        // Regex patterns for video URLs that may appear in UI or share text
+        private val BROWSER_PACKAGES = setOf(
+            "com.android.chrome",
+            "com.chrome.beta",
+            "com.chrome.canary",
+            "com.chrome.dev",
+            "org.chromium.chrome",
+            "com.sec.android.app.sbrowser",
+            "org.mozilla.firefox",
+            "com.brave.browser",
+            "com.microsoft.emmx",
+            "com.opera.browser",
+        )
+
+        private val BROWSER_URL_BAR_IDS = listOf(
+            "com.android.chrome:id/url_bar",
+            "org.chromium.chrome:id/url_bar",
+            "com.chrome.beta:id/url_bar",
+            "com.chrome.canary:id/url_bar",
+            "com.chrome.dev:id/url_bar",
+            "com.sec.android.app.sbrowser:id/location_bar_edit_text",
+            "org.mozilla.firefox:id/mozac_browser_toolbar_url_view",
+            "com.brave.browser:id/url_bar",
+            "com.microsoft.emmx:id/url_bar",
+            "com.opera.browser:id/url_field",
+        )
+
+        private val YOUTUBE_TITLE_VIEW_IDS = listOf(
+            "com.google.android.youtube:id/video_title",
+            "com.google.android.youtube:id/title",
+            "com.google.android.youtube:id/watch_title",
+            "com.google.android.youtube:id/next_video_title",
+            "com.google.android.youtube:id/playlist_name",
+        )
+
         private val URL_PATTERN = Pattern.compile(
             """https?://[^\s<>"{}|\\^`]+""",
             Pattern.CASE_INSENSITIVE
@@ -44,6 +78,7 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
             Regex("""(?:www\.|m\.)?youtube\.com/watch\?.*v=[\w-]+"""),
             Regex("""youtu\.be/[\w-]+"""),
             Regex("""(?:www\.|m\.)?youtube\.com/shorts/[\w-]+"""),
+            Regex("""(?:www\.|m\.)?youtube\.com/live/[\w-]+"""),
             Regex("""music\.youtube\.com/watch\?.*v=[\w-]+"""),
             Regex("""(?:www\.)?instagram\.com/(?:reel|reels|p|tv)/[\w-]+"""),
             Regex("""(?:www\.|m\.)?facebook\.com/(?:watch|reel)/?\??.*"""),
@@ -52,6 +87,8 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
             Regex("""(?:www\.)?(?:twitter|x)\.com/.+/status/\d+"""),
             Regex("""(?:www\.)?threads\.net/@[\w.]+/post/[\w-]+"""),
             Regex("""(?:www\.)?tiktok\.com/@[\w.]+/video/\d+"""),
+            Regex("""(?:www\.)?vimeo\.com/\d+"""),
+            Regex("""(?:www\.)?dailymotion\.com/video/[\w-]+"""),
             Regex(""".*\.(?:mp4|mkv|webm|m4v|mov|flv|m3u8|mpd)(\?.*)?${'$'}""", RegexOption.IGNORE_CASE)
         )
     }
@@ -68,6 +105,7 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
                 currentSettings = settings
             }
         }
+        Log.i(TAG, "MediaDetectionAccessibilityService created")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -76,11 +114,29 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
         val pkgName = event.packageName?.toString() ?: return
         if (pkgName == packageName) return // Ignore events from our own app
 
-        // Do NOT monitor if background fetching is off or app is not in the monitored packages list
-        if (!currentSettings.backgroundFetchingEnabled) return
-        if (!currentSettings.monitoredPackageNames.contains(pkgName)) return
+        // Check if monitoring is active
+        val monitored = if (currentSettings.monitoredPackageNames.isNotEmpty()) {
+            currentSettings.monitoredPackageNames
+        } else {
+            setOf("com.android.chrome", "com.google.android.youtube")
+        }
+
+        // If package is not monitored and not a known browser/YouTube, skip
+        val isBrowser = BROWSER_PACKAGES.contains(pkgName) || pkgName.contains("chrome") || pkgName.contains("browser")
+        val isYouTube = pkgName == "com.google.android.youtube" || pkgName == "com.google.android.apps.youtube.music"
+
+        if (!monitored.contains(pkgName) && !isBrowser && !isYouTube) {
+            return
+        }
 
         val eventType = event.eventType
+
+        // 1. Check Media / Playback Notifications (e.g. YouTube / Chrome background playback)
+        if (eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+            handleNotificationEvent(event, pkgName)
+            return
+        }
+
         if (eventType != AccessibilityEvent.TYPE_VIEW_CLICKED &&
             eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
             eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
@@ -88,15 +144,26 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 1. Look for explicit URLs in event text and content description
+        val rootNode = try { rootInActiveWindow } catch (_: Exception) { null }
+        val sourceNode = try { event.source } catch (_: Exception) { null }
+
+        // 2. Check Browser Address Bar (Chrome, Chromium, etc.)
+        if (isBrowser) {
+            handleBrowserEvent(event, rootNode, sourceNode, pkgName)
+            return
+        }
+
+        // 3. Check YouTube app UI
+        if (isYouTube) {
+            handleYouTubeEvent(event, sourceNode, rootNode, pkgName)
+            return
+        }
+
+        // 4. Check for direct video/media URLs in text/content description for other apps
         val textCandidates = mutableListOf<String>()
         event.text?.forEach { textCandidates.add(it.toString()) }
         event.contentDescription?.let { textCandidates.add(it.toString()) }
 
-        val rootNode = rootInActiveWindow
-        val sourceNode = event.source
-
-        // Check text candidates for direct URLs
         for (candidate in textCandidates) {
             val extractedUrl = extractSupportedUrl(candidate)
             if (extractedUrl != null) {
@@ -104,10 +171,64 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
                 return
             }
         }
+    }
 
-        // 2. Specific handling for native YouTube / YouTube Music
-        if (pkgName == "com.google.android.youtube" || pkgName == "com.google.android.apps.youtube.music") {
-            handleYouTubeEvent(event, sourceNode, rootNode, pkgName)
+    private fun handleNotificationEvent(event: AccessibilityEvent, pkgName: String) {
+        val parcelable = event.parcelableData as? Notification ?: return
+        val extras = parcelable.extras ?: return
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: return
+        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim()
+
+        if (isIgnoredLabel(title)) return
+
+        Log.d(TAG, "Notification received from $pkgName: '$title' (sub: '$subText')")
+
+        if (pkgName.contains("youtube")) {
+            val cleanTitle = cleanYouTubeTitle(title) ?: title
+            resolveYouTubeTitleAndEmit(cleanTitle, pkgName)
+        } else if (BROWSER_PACKAGES.contains(pkgName) && subText != null && isSupportedDomain(subText)) {
+            val cleanTitle = cleanYouTubeTitle(title) ?: title
+            resolveYouTubeTitleAndEmit(cleanTitle, pkgName)
+        }
+    }
+
+    private fun handleBrowserEvent(
+        event: AccessibilityEvent,
+        rootNode: AccessibilityNodeInfo?,
+        sourceNode: AccessibilityNodeInfo?,
+        pkgName: String,
+    ) {
+        // Try known browser URL bar IDs
+        if (rootNode != null) {
+            for (id in BROWSER_URL_BAR_IDS) {
+                try {
+                    val nodes = rootNode.findAccessibilityNodeInfosByViewId(id)
+                    for (node in nodes) {
+                        val rawText = node.text?.toString()?.trim()
+                        if (!rawText.isNullOrBlank()) {
+                            val candidate = normalizeUrl(rawText)
+                            if (isSupportedVideoUrl(candidate)) {
+                                Log.i(TAG, "Found video URL in browser bar: $candidate")
+                                emitIfNew(candidate, pkgName, null, null)
+                                return
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        // Check text / description candidates
+        val textCandidates = mutableListOf<String>()
+        event.text?.forEach { textCandidates.add(it.toString()) }
+        event.contentDescription?.let { textCandidates.add(it.toString()) }
+
+        for (candidate in textCandidates) {
+            val extractedUrl = extractSupportedUrl(candidate)
+            if (extractedUrl != null) {
+                emitIfNew(extractedUrl, pkgName, null, null)
+                return
+            }
         }
     }
 
@@ -117,6 +238,25 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
         rootNode: AccessibilityNodeInfo?,
         pkgName: String,
     ) {
+        // Look up YouTube video title IDs in the window
+        if (rootNode != null) {
+            for (id in YOUTUBE_TITLE_VIEW_IDS) {
+                try {
+                    val nodes = rootNode.findAccessibilityNodeInfosByViewId(id)
+                    for (node in nodes) {
+                        val text = node.text?.toString()?.trim()
+                        if (!text.isNullOrBlank()) {
+                            val clean = cleanYouTubeTitle(text)
+                            if (clean != null && clean.length >= 3) {
+                                resolveYouTubeTitleAndEmit(clean, pkgName)
+                                return
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
         // Collect text and content descriptions from source and surrounding nodes
         val descriptions = mutableListOf<String>()
         event.contentDescription?.let { descriptions.add(it.toString()) }
@@ -125,7 +265,6 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
         sourceNode?.let { node ->
             node.contentDescription?.let { descriptions.add(it.toString()) }
             node.text?.let { descriptions.add(it.toString()) }
-            // Check direct child nodes for title
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { child ->
                     child.contentDescription?.let { descriptions.add(it.toString()) }
@@ -143,11 +282,6 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
         }
     }
 
-    /**
-     * Cleans up YouTube accessibility strings into a pure video title.
-     * YouTube typically formats item contentDescription as:
-     * "[Title] by [Channel] [Time/Views] ... Play video" or "[Title] - [Channel] - [Views]".
-     */
     private fun cleanYouTubeTitle(raw: String): String? {
         if (raw.isBlank() || raw.length < 3) return null
 
@@ -155,6 +289,7 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
             .replace(Regex("""(?i)\s*-\s*play video.*"""), "")
             .replace(Regex("""(?i)\s*play video.*"""), "")
             .replace(Regex("""(?i)\s*action menu.*"""), "")
+            .replace(Regex("""(?i)\s*go to channel.*"""), "")
             .trim()
 
         // If formatted as "Title by Channel ...", extract Title
@@ -162,19 +297,23 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
         if (byMatch != null) {
             cleaned = byMatch.groupValues[1].trim()
         } else if (cleaned.contains(" - ")) {
-            // Take first part if separated by dashes
             cleaned = cleaned.substringBefore(" - ").trim()
         }
 
-        // Avoid common UI labels
-        val ignoredLabels = listOf(
-            "youtube", "home", "subscriptions", "library", "explore",
-            "search", "notifications", "shorts", "cast", "account",
-            "play", "pause", "next", "previous"
-        )
-        if (cleaned.lowercase() in ignoredLabels) return null
+        if (isIgnoredLabel(cleaned)) return null
 
         return cleaned.ifBlank { null }
+    }
+
+    private fun isIgnoredLabel(label: String): Boolean {
+        val lower = label.lowercase().trim()
+        val ignoredLabels = listOf(
+            "youtube", "youtube music", "home", "subscriptions", "library", "explore",
+            "search", "notifications", "shorts", "cast", "account", "you",
+            "play", "pause", "next", "previous", "chrome", "google chrome", "browser",
+            "new tab", "close tab", "tap to see tabs", "more options"
+        )
+        return lower in ignoredLabels || lower.length < 3
     }
 
     private fun resolveYouTubeTitleAndEmit(title: String, pkgName: String) {
@@ -188,7 +327,7 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
         serviceScope.launch {
             try {
                 NewPipeEngine.ensureInitialized()
-                Log.i(TAG, "Searching YouTube for title: $title")
+                Log.i(TAG, "Resolving YouTube title via NewPipe: '$title'")
                 val search = ServiceList.YouTube.getSearchExtractor(title)
                 search.fetchPage()
                 val items = search.initialPage?.items ?: emptyList()
@@ -198,7 +337,7 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
                     val resolvedUrl = firstVideo.url
                     val resolvedTitle = firstVideo.name
                     val thumb = firstVideo.thumbnails?.firstOrNull()?.url
-                    Log.i(TAG, "Resolved YouTube title '$title' to URL: $resolvedUrl ($resolvedTitle)")
+                    Log.i(TAG, "Resolved '$title' -> $resolvedUrl ($resolvedTitle)")
 
                     emitIfNew(
                         url = resolvedUrl,
@@ -215,11 +354,33 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun normalizeUrl(raw: String): String {
+        val trimmed = raw.trim()
+        return if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            "https://$trimmed"
+        } else {
+            trimmed
+        }
+    }
+
+    private fun isSupportedVideoUrl(url: String): Boolean {
+        return SUPPORTED_URL_PATTERNS.any { it.containsMatchIn(url) }
+    }
+
+    private fun isSupportedDomain(text: String): Boolean {
+        val lower = text.lowercase()
+        return lower.contains("youtube.com") || lower.contains("youtu.be") ||
+                lower.contains("instagram.com") || lower.contains("facebook.com") ||
+                lower.contains("twitter.com") || lower.contains("x.com") ||
+                lower.contains("tiktok.com") || lower.contains("vimeo.com") ||
+                lower.contains("dailymotion.com")
+    }
+
     private fun extractSupportedUrl(text: String): String? {
         val matcher = URL_PATTERN.matcher(text)
         while (matcher.find()) {
             val candidate = matcher.group()
-            if (SUPPORTED_URL_PATTERNS.any { it.containsMatchIn(candidate) }) {
+            if (isSupportedVideoUrl(candidate)) {
                 return candidate
             }
         }
@@ -253,16 +414,16 @@ class MediaDetectionAccessibilityService : AccessibilityService() {
         Log.i(TAG, "Accessibility service emitted detection: $url ($appLabel)")
     }
 
-    private fun guessAppLabel(pkg: String): String = when (pkg) {
-        "com.google.android.youtube" -> "YouTube"
-        "com.google.android.apps.youtube.music" -> "YouTube Music"
-        "com.instagram.android" -> "Instagram"
-        "com.facebook.katana" -> "Facebook"
-        "com.twitter.android" -> "Twitter/X"
-        "com.instagram.barcelona" -> "Threads"
-        "com.zhiliaoapp.musically" -> "TikTok"
-        "com.android.chrome" -> "Chrome"
-        else -> "App"
+    private fun guessAppLabel(pkg: String): String = when {
+        pkg.contains("youtube.music") -> "YouTube Music"
+        pkg.contains("youtube") -> "YouTube"
+        pkg.contains("instagram") -> "Instagram"
+        pkg.contains("facebook") -> "Facebook"
+        pkg.contains("twitter") -> "Twitter/X"
+        pkg.contains("threads") -> "Threads"
+        pkg.contains("tiktok") -> "TikTok"
+        pkg.contains("chrome") -> "Chrome"
+        else -> "Browser"
     }
 
     override fun onInterrupt() {

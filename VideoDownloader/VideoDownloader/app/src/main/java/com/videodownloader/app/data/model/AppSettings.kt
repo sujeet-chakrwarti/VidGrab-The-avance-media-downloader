@@ -10,8 +10,8 @@ data class MonitoredApp(
 
 data class AppSettings(
     val darkThemeEnabled: Boolean = false,          // §4.7 Theme — light is default
-    val backgroundFetchingEnabled: Boolean = false,   // §4.7 Background Fetching
-    val monitoredPackageNames: Set<String> = emptySet(),
+    val backgroundFetchingEnabled: Boolean = true,   // Default to enabled for immediate detection
+    val monitoredPackageNames: Set<String> = setOf("com.android.chrome", "com.google.android.youtube"),
     val multiAudioTrackEnabled: Boolean = false,      // §4.7 Multiple Audio Tracks
     val threadCount: Int = 4,                         // §4.7 Number of Threads, range 1-32
     val storageLocationUri: String? = null,           // §4.7 Storage Location (SAF tree URI)

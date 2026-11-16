@@ -95,15 +95,22 @@ class MainActivity : ComponentActivity() {
         // (e.g. after reboot, app update, or the process being killed).
         kotlinx.coroutines.MainScope().launch {
             val s = app.settingsRepository.settingsFlow.first()
+            val effectivePackages = if (s.monitoredPackageNames.isEmpty()) {
+                val defaults = setOf("com.android.chrome", "com.google.android.youtube")
+                app.settingsRepository.setMonitoredPackages(defaults)
+                defaults
+            } else {
+                s.monitoredPackageNames
+            }
+
             val consentGranted = android.net.VpnService.prepare(this@MainActivity) == null
             if (s.backgroundFetchingEnabled && consentGranted &&
-                s.monitoredPackageNames.isNotEmpty() &&
                 !com.videodownloader.app.data.vpn.SniffVpnService.isRunning
             ) {
                 val vpnIntent = Intent(this@MainActivity, com.videodownloader.app.data.vpn.SniffVpnService::class.java)
                     .putStringArrayListExtra(
                         com.videodownloader.app.data.vpn.SniffVpnService.EXTRA_MONITORED_PACKAGES,
-                        ArrayList(s.monitoredPackageNames)
+                        ArrayList(effectivePackages)
                     )
                 runCatching { startForegroundService(vpnIntent) }
             }

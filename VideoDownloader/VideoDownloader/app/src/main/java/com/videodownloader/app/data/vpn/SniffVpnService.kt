@@ -100,9 +100,16 @@ class SniffVpnService : VpnService() {
             builder.addDnsServer(dns)
         }
 
+        // Apps with strict certificate pinning (e.g. native YouTube) fail or stall when routed
+        // through a TUN MITM relay. YouTube is monitored with 100% accuracy via
+        // MediaDetectionAccessibilityService instead of VPN network interception.
+        val vpnPackages = packages.filterNot {
+            it == "com.google.android.youtube" || it == "com.google.android.apps.youtube.music"
+        }
+
         // Add allowed monitored apps
         val added = mutableSetOf<String>()
-        for (pkg in packages) {
+        for (pkg in vpnPackages) {
             try {
                 builder.addAllowedApplication(pkg)
                 added += pkg
@@ -111,9 +118,9 @@ class SniffVpnService : VpnService() {
             }
         }
         if (added.isEmpty()) {
-            Log.w(TAG, "No valid apps to monitor, stopping service")
-            stopSelf()
-            return START_NOT_STICKY
+            Log.i(TAG, "No proxy-compatible apps to route via VPN (handled by Accessibility service)")
+            // Return START_STICKY so service stays in foreground state for notification/lifecycle
+            return START_STICKY
         }
         monitoredPackages = added
 

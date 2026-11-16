@@ -213,6 +213,83 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
                         )
 
+                        // Top Popup Permission (SYSTEM_ALERT_WINDOW)
+                        val hasOverlay = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                            AndroidSettings.canDrawOverlays(context)
+                        } else true
+
+                        SettingsRow(
+                            icon = Icons.Filled.Layers,
+                            title = "Display Over Other Apps",
+                            subtitle = if (hasOverlay) "Granted — top popup displays over apps" else "Required to display top popup card over Chrome & YouTube",
+                            trailing = {
+                                if (hasOverlay) {
+                                    PillChip(
+                                        text = "Granted",
+                                        backgroundColor = Color(0xFF1FB57A).copy(alpha = 0.15f),
+                                        contentColor = Color(0xFF1FB57A),
+                                    )
+                                } else {
+                                    Button(
+                                        onClick = {
+                                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                                                val intent = Intent(
+                                                    AndroidSettings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                    Uri.parse("package:${context.packageName}")
+                                                )
+                                                context.startActivity(intent)
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        shape = RoundedCornerShape(16.dp),
+                                    ) {
+                                        Text("Grant", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            },
+                        )
+
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 12.dp),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                        )
+
+                        // Media Detection (Accessibility)
+                        val am = context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager
+                        val hasA11y = am?.getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                            ?.any { it.resolveInfo.serviceInfo.packageName == context.packageName } == true
+
+                        SettingsRow(
+                            icon = Icons.Filled.Accessibility,
+                            title = "Media Detection (Accessibility)",
+                            subtitle = if (hasA11y) "Active — instant detection in Chrome & YouTube" else "Enable for automatic video detection in Chrome & YouTube",
+                            trailing = {
+                                if (hasA11y) {
+                                    PillChip(
+                                        text = "Enabled",
+                                        backgroundColor = Color(0xFF1FB57A).copy(alpha = 0.15f),
+                                        contentColor = Color(0xFF1FB57A),
+                                    )
+                                } else {
+                                    Button(
+                                        onClick = {
+                                            val intent = Intent(AndroidSettings.ACTION_ACCESSIBILITY_SETTINGS)
+                                            context.startActivity(intent)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        shape = RoundedCornerShape(16.dp),
+                                    ) {
+                                        Text("Enable", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            },
+                        )
+
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 12.dp),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                        )
+
                         // Enhanced Detection (CA Certificate)
                         SettingsRow(
                             icon = Icons.Filled.Security,

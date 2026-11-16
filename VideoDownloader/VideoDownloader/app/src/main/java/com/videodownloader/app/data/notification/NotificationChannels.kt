@@ -27,6 +27,8 @@ fun registerNotificationChannels(context: Context) {
             description = "Video stream detected in monitored apps"
             enableVibration(true)
             lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+            setBypassDnd(true)
+            setShowBadge(true)
         }
     )
     manager.createNotificationChannel(

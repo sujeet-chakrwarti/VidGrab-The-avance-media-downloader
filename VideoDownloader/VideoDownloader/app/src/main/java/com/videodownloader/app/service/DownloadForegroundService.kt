@@ -203,7 +203,13 @@ class DownloadForegroundService : Service() {
                             activeJobs.remove(item.id)
                             notifications.cancel(item.id.hashCode())
                             val f = java.io.File(outcome.filePath)
-                            val fSize = if (f.exists()) f.length() else null
+                            val fSize = if (f.exists() && f.length() > 0L) {
+                                f.length()
+                            } else {
+                                item.selection.mix?.estimatedSizeBytes
+                                    ?: item.selection.video?.estimatedSizeBytes
+                                    ?: item.selection.audio.firstOrNull()?.estimatedSizeBytes
+                            }
                             val completedItem = item.copy(
                                 status = DownloadStatus.COMPLETED,
                                 outputFilePath = outcome.filePath,

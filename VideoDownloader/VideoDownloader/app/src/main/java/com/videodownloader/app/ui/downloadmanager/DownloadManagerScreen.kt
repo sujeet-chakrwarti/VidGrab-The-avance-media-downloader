@@ -477,13 +477,58 @@ private fun getStatusText(item: DownloadItem): String = when (item.status) {
             val secs = it % 60
             "%d:%02d".format(java.util.Locale.US, mins, secs)
         } ?: "--:--"
-        "Downloading... ${item.progressPercent}% · $speedMb MB/s · ETA $etaStr"
+        val totalBytes = resolveEstimatedSize(item)
+        if (totalBytes > 0L) {
+            val downloadedBytes = (totalBytes * (item.progressPercent.coerceIn(0, 100))) / 100
+            "Downloading... ${item.progressPercent}% · ${formatDisplaySize(downloadedBytes)} / ${formatDisplaySize(totalBytes)} · $speedMb MB/s"
+        } else {
+            "Downloading... ${item.progressPercent}% · $speedMb MB/s · ETA $etaStr"
+        }
     }
     DownloadStatus.COMPLETED -> {
-        val sizeMB = "%.1f".format(java.util.Locale.US, (item.finalSizeBytes ?: 0L) / 1024.0 / 1024.0)
-        "Completed · $sizeMB MB"
+        val realSize = resolveRealSize(item)
+        if (realSize > 0L) {
+            "Completed · ${formatDisplaySize(realSize)}"
+        } else {
+            "Completed"
+        }
     }
     DownloadStatus.FAILED -> "Failed · Tap to retry"
-    DownloadStatus.PAUSED -> "Paused · ${item.progressPercent}%"
+    DownloadStatus.PAUSED -> {
+        val totalBytes = resolveEstimatedSize(item)
+        if (totalBytes > 0L) {
+            val downloadedBytes = (totalBytes * (item.progressPercent.coerceIn(0, 100))) / 100
+            "Paused · ${item.progressPercent}% · ${formatDisplaySize(downloadedBytes)} / ${formatDisplaySize(totalBytes)}"
+        } else {
+            "Paused · ${item.progressPercent}%"
+        }
+    }
     DownloadStatus.QUEUED -> "Queued"
+}
+
+private fun resolveRealSize(item: DownloadItem): Long {
+    if ((item.finalSizeBytes ?: 0L) > 0L) return item.finalSizeBytes!!
+    val path = item.outputFilePath
+    if (!path.isNullOrBlank()) {
+        val f = java.io.File(path)
+        if (f.exists() && f.length() > 0L) return f.length()
+    }
+    return resolveEstimatedSize(item)
+}
+
+private fun resolveEstimatedSize(item: DownloadItem): Long {
+    return item.selection.mix?.estimatedSizeBytes?.takeIf { it > 0 }
+        ?: item.selection.video?.estimatedSizeBytes?.takeIf { it > 0 }
+        ?: item.selection.audio.firstOrNull()?.estimatedSizeBytes?.takeIf { it > 0 }
+        ?: 0L
+}
+
+private fun formatDisplaySize(bytes: Long): String {
+    if (bytes <= 0L) return ""
+    return when {
+        bytes >= 1024L * 1024L * 1024L -> "%.2f GB".format(java.util.Locale.US, bytes / (1024.0 * 1024.0 * 1024.0))
+        bytes >= 1024L * 1024L -> "%.1f MB".format(java.util.Locale.US, bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> "%.1f KB".format(java.util.Locale.US, bytes / 1024.0)
+        else -> "$bytes B"
+    }
 }
