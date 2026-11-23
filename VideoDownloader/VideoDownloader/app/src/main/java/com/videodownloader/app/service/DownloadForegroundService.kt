@@ -8,10 +8,7 @@ import com.videodownloader.app.R
 import com.videodownloader.app.VideoDownloaderApp
 import com.videodownloader.app.data.model.DownloadStatus
 import com.videodownloader.app.data.notification.CHANNEL_DOWNLOAD_PROGRESS
-import com.videodownloader.app.data.notification.DetectionRegistry
 import com.videodownloader.app.data.notification.DownloadNotificationManager
-import com.videodownloader.app.data.notification.EXTRA_DETECTION_ID
-import com.videodownloader.app.data.notification.EXTRA_SELECTED_QUALITY_INDEX
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,7 +51,6 @@ class DownloadForegroundService : Service() {
         }
 
         when (intent?.action) {
-            ACTION_START_FROM_DETECTION -> handleStartFromDetection(intent)
             ACTION_START_QUEUE -> processQueue()
             ACTION_PAUSE -> intent.getStringExtra(EXTRA_DOWNLOAD_ID)?.let { handlePause(it) }
             ACTION_RESUME -> {
@@ -69,28 +65,6 @@ class DownloadForegroundService : Service() {
             ACTION_CANCEL -> intent.getStringExtra(EXTRA_DOWNLOAD_ID)?.let { handleCancel(it) }
         }
         return START_STICKY
-    }
-
-    private fun handleStartFromDetection(intent: Intent) {
-        val detectionId = intent.getStringExtra(EXTRA_DETECTION_ID) ?: return
-        val selectedIndex = intent.getIntExtra(EXTRA_SELECTED_QUALITY_INDEX, 0)
-        val (request, qualities) = DetectionRegistry.get(detectionId) ?: return
-        val stream = qualities.getOrNull(selectedIndex) ?: return
-        val app = application as VideoDownloaderApp
-
-        scope.launch {
-            val item = com.videodownloader.app.data.model.DownloadItem(
-                id = UUID.randomUUID().toString(),
-                title = request.videoTitle ?: request.url,
-                thumbnailUrl = request.thumbnailUrl,
-                sourceUrl = request.url,
-                selection = com.videodownloader.app.data.model.StreamSelection(mix = stream),
-                headers = request.headers,
-                status = DownloadStatus.QUEUED,
-            )
-            app.downloadRepository.upsert(item)
-            processQueue()
-        }
     }
 
     private fun getStorageDir(app: VideoDownloaderApp, customUriString: String?): String {
@@ -296,7 +270,6 @@ class DownloadForegroundService : Service() {
         var isRunning = false
             private set
 
-        const val ACTION_START_FROM_DETECTION = "com.videodownloader.app.action.START_FROM_DETECTION"
         const val ACTION_START_QUEUE = "com.videodownloader.app.action.START_QUEUE"
         const val ACTION_PAUSE = "com.videodownloader.app.action.PAUSE"
         const val ACTION_RESUME = "com.videodownloader.app.action.RESUME"

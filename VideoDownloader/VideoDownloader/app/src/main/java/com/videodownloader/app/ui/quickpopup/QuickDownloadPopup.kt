@@ -34,7 +34,6 @@ import coil.compose.AsyncImage
 import com.videodownloader.app.data.model.FetchResult
 import com.videodownloader.app.data.model.StreamFormat
 import com.videodownloader.app.data.model.StreamKind
-import com.videodownloader.app.data.vpn.DetectedMediaRequest
 
 /**
  * Floating Top Popup Card matching design/image/Detected notification.png and
@@ -59,7 +58,7 @@ import com.videodownloader.app.data.vpn.DetectedMediaRequest
 @Composable
 fun QuickDownloadPopup(
     fetchResult: FetchResult?,
-    request: DetectedMediaRequest?,
+    sourceAppLabel: String? = null,
     errorMessage: String?,
     onDownload: (StreamFormat) -> Unit,
     onMoreOptions: () -> Unit,
@@ -210,8 +209,8 @@ fun QuickDownloadPopup(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.Center
                     ) {
-                        val sourceApp = request?.sourceAppLabel
-                            ?: if (request?.url?.contains("youtube") == true || fetchResult?.sourceUrl?.contains("youtube") == true) "YouTube"
+                        val sourceApp = sourceAppLabel
+                            ?: if (fetchResult?.sourceUrl?.contains("youtube") == true) "YouTube"
                             else "Browser"
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -239,7 +238,6 @@ fun QuickDownloadPopup(
                         }
 
                         val title = fetchResult?.pageTitle
-                            ?: request?.videoTitle
                             ?: "Video detected"
                         Text(
                             text = title,

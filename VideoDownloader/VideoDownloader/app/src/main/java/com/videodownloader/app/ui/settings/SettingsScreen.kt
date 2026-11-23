@@ -1,22 +1,16 @@
 package com.videodownloader.app.ui.settings
 
-import android.app.Activity
 import android.content.Intent
 import android.net.Uri
-import android.net.VpnService
 import android.provider.Settings as AndroidSettings
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -27,22 +21,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.videodownloader.app.R
 import com.videodownloader.app.data.model.MAX_THREAD_COUNT
 import com.videodownloader.app.data.model.MIN_THREAD_COUNT
+import com.videodownloader.app.data.model.SearchEngine
 import com.videodownloader.app.ui.components.PillChip
 import com.videodownloader.app.util.SimpleViewModelFactory
 import com.videodownloader.app.util.currentApp
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
-    onOpenAppsToMonitor: () -> Unit,
     onPickFolder: () -> Unit = {},
     onOpenUpdates: () -> Unit = {},
 ) {
@@ -52,23 +45,12 @@ fun SettingsScreen(
         factory = SimpleViewModelFactory { SettingsViewModel(it.settingsRepository, it) }.also { SimpleViewModelFactory.appRef = app }
     )
     val settings by viewModel.settings.collectAsState()
+    val isOldCertPresent by viewModel.isOldCertPresent.collectAsState()
 
-    // VPN permission launcher: prompts the system VPN consent dialog
-    val vpnPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.onToggleBackgroundFetching(true)
-        } else {
-            viewModel.onToggleBackgroundFetching(false)
-        }
-    }
-
-    val vpnError by viewModel.vpnError.collectAsState()
-    val certExported by viewModel.certExported.collectAsState()
-    val certStatus by viewModel.certStatus.collectAsState()
-    var showCertInstructions by remember { mutableStateOf(false) }
+    var showSearchEngineDialog by remember { mutableStateOf(false) }
+    var showClearDataDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
+    var showContactDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -86,269 +68,75 @@ fun SettingsScreen(
             )
         }
 
-        // ── Group 1: Background Fetching ─────────────────────────────────────
-        item {
-            SettingsGroupCard {
-                // Row 1: Enable Background Fetching
-                SettingsRow(
-                    icon = Icons.Filled.Sensors,
-                    title = "Enable Background Fetching",
-                    subtitle = "Detect video streams across monitored apps",
-                    trailing = {
-                        Switch(
-                            checked = settings.backgroundFetchingEnabled,
-                            onCheckedChange = { enabled ->
-                                if (enabled) {
-                                    val prepareIntent = VpnService.prepare(context)
-                                    if (prepareIntent != null) {
-                                        vpnPermissionLauncher.launch(prepareIntent)
-                                    } else {
-                                        viewModel.onToggleBackgroundFetching(true)
-                                    }
-                                } else {
-                                    viewModel.onToggleBackgroundFetching(false)
-                                }
-                            },
-                        )
+        // ── One-time Old Certificate Card (§3.11, §4.7) ──────────────────────
+        if (isOldCertPresent && !settings.oldCertDismissed) {
+            item {
+                OldCertificateCard(
+                    onOpenSecuritySettings = {
+                        val intent = Intent(AndroidSettings.ACTION_SECURITY_SETTINGS)
+                        context.startActivity(intent)
                     },
+                    onDismiss = {
+                        viewModel.onDismissOldCertCard()
+                    }
                 )
-
-                // Warning / Error banners if applicable
-                if (viewModel.isAnotherVpnActive()) {
-                    Spacer(Modifier.height(8.dp))
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                Icons.Filled.Warning,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "Background Fetching is off — another VPN connection is active",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                            )
-                        }
-                    }
-                }
-
-                vpnError?.let { error ->
-                    Spacer(Modifier.height(8.dp))
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                Icons.Filled.ErrorOutline,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = error,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                            )
-                        }
-                    }
-                }
-
-                // If Background Fetching is enabled, show Apps to Monitor and Enhanced Detection
-                AnimatedVisibility(visible = settings.backgroundFetchingEnabled) {
-                    Column {
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 12.dp),
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                        )
-
-                        // Apps to Monitor
-                        SettingsRow(
-                            icon = Icons.Filled.Apps,
-                            title = "Apps to Monitor",
-                            subtitle = "Watch selected apps for video links",
-                            onClick = onOpenAppsToMonitor,
-                            trailing = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    val count = settings.monitoredPackageNames.size
-                                    PillChip(
-                                        text = "$count ${if (count == 1) "app" else "apps"}",
-                                        backgroundColor = MaterialTheme.colorScheme.surfaceVariant,
-                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    PillChip(
-                                        text = "Active",
-                                        backgroundColor = Color(0xFF1FB57A).copy(alpha = 0.15f),
-                                        contentColor = Color(0xFF1FB57A),
-                                    )
-                                    Icon(
-                                        Icons.Filled.KeyboardArrowRight,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                            },
-                        )
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 12.dp),
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                        )
-
-                        // Top Popup Permission (SYSTEM_ALERT_WINDOW)
-                        val hasOverlay = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                            AndroidSettings.canDrawOverlays(context)
-                        } else true
-
-                        SettingsRow(
-                            icon = Icons.Filled.Layers,
-                            title = "Display Over Other Apps",
-                            subtitle = if (hasOverlay) "Granted — top popup displays over apps" else "Required to display top popup card over Chrome & YouTube",
-                            trailing = {
-                                if (hasOverlay) {
-                                    PillChip(
-                                        text = "Granted",
-                                        backgroundColor = Color(0xFF1FB57A).copy(alpha = 0.15f),
-                                        contentColor = Color(0xFF1FB57A),
-                                    )
-                                } else {
-                                    Button(
-                                        onClick = {
-                                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                                                val intent = Intent(
-                                                    AndroidSettings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                                    Uri.parse("package:${context.packageName}")
-                                                )
-                                                context.startActivity(intent)
-                                            }
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                        shape = RoundedCornerShape(16.dp),
-                                    ) {
-                                        Text("Grant", style = MaterialTheme.typography.labelSmall)
-                                    }
-                                }
-                            },
-                        )
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 12.dp),
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                        )
-
-                        // Media Detection (Accessibility)
-                        val am = context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager
-                        val hasA11y = am?.getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-                            ?.any { it.resolveInfo.serviceInfo.packageName == context.packageName } == true
-
-                        SettingsRow(
-                            icon = Icons.Filled.Accessibility,
-                            title = "Media Detection (Accessibility)",
-                            subtitle = if (hasA11y) "Active — instant detection in Chrome & YouTube" else "Enable for automatic video detection in Chrome & YouTube",
-                            trailing = {
-                                if (hasA11y) {
-                                    PillChip(
-                                        text = "Enabled",
-                                        backgroundColor = Color(0xFF1FB57A).copy(alpha = 0.15f),
-                                        contentColor = Color(0xFF1FB57A),
-                                    )
-                                } else {
-                                    Button(
-                                        onClick = {
-                                            val intent = Intent(AndroidSettings.ACTION_ACCESSIBILITY_SETTINGS)
-                                            context.startActivity(intent)
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                        shape = RoundedCornerShape(16.dp),
-                                    ) {
-                                        Text("Enable", style = MaterialTheme.typography.labelSmall)
-                                    }
-                                }
-                            },
-                        )
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 12.dp),
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                        )
-
-                        // Enhanced Detection (CA Certificate)
-                        SettingsRow(
-                            icon = Icons.Filled.Security,
-                            title = "Enhanced Detection (CA Cert)",
-                            subtitle = if (certExported) "Certificate ready in Downloads" else "Install local CA cert for HTTPS links",
-                            trailing = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    if (!certExported) {
-                                        Button(
-                                            onClick = { viewModel.exportCertificate() },
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                            shape = RoundedCornerShape(16.dp),
-                                        ) {
-                                            Text("Save Cert", style = MaterialTheme.typography.labelSmall)
-                                        }
-                                    }
-                                    IconButton(
-                                        onClick = { showCertInstructions = true },
-                                        modifier = Modifier.size(36.dp),
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.Info,
-                                            contentDescription = "Installation instructions",
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                    }
-                                }
-                            },
-                        )
-
-                        certStatus?.let { status ->
-                            Text(
-                                text = status,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(top = 6.dp, start = 52.dp),
-                            )
-                        }
-                    }
-                }
             }
         }
 
-        // ── Group 2: Preferences ─────────────────────────────────────────────
+        // ── Card 1: Browser (§4.7) ───────────────────────────────────────────
         item {
             SettingsGroupCard {
-                // Row 1: Multiple Audio Tracks
+                // Search engine
+                SettingsRow(
+                    icon = Icons.Filled.Search,
+                    title = "Search engine",
+                    subtitle = settings.searchEngine.displayName,
+                    onClick = { showSearchEngineDialog = true },
+                    trailing = {
+                        Icon(
+                            Icons.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                )
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 12.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                )
+
+                // Clear browsing data
+                SettingsRow(
+                    icon = Icons.Filled.DeleteSweep,
+                    title = "Clear browsing data",
+                    subtitle = "Cookies, cache and site data",
+                    onClick = { showClearDataDialog = true },
+                    trailing = {
+                        Icon(
+                            Icons.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                )
+            }
+        }
+
+        // ── Card 2: Preferences (§4.7) ───────────────────────────────────────
+        item {
+            SettingsGroupCard {
+                // Multiple Audio Tracks
                 SettingsRow(
                     icon = Icons.Filled.GraphicEq,
                     title = "Multiple Audio Tracks",
-                    subtitle = "Allow more than one audio track in Fetch Results",
+                    subtitle = "Allow more than one audio track in Fetch Results and Mix",
                     trailing = {
                         Switch(
                             checked = settings.multiAudioTrackEnabled,
-                            onCheckedChange = { viewModel.onToggleMultiAudio(it) },
+                            onCheckedChange = viewModel::onToggleMultiAudio,
                         )
                     },
                 )
@@ -358,16 +146,28 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
                 )
 
-                // Row 2: Theme
+                // Theme
                 SettingsRow(
-                    icon = Icons.Filled.Brightness4,
+                    icon = Icons.Filled.Contrast,
                     title = "Theme",
-                    subtitle = if (settings.darkThemeEnabled) "Dark mode active" else "Light mode active",
+                    subtitle = if (settings.darkThemeEnabled) "Dark" else "Light",
                     trailing = {
-                        ThemeSegmentedControl(
-                            isDark = settings.darkThemeEnabled,
-                            onSelectDark = { viewModel.onToggleDarkTheme(it) },
-                        )
+                        SingleChoiceSegmentedButtonRow {
+                            SegmentedButton(
+                                selected = !settings.darkThemeEnabled,
+                                onClick = { viewModel.onToggleDarkTheme(false) },
+                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            ) {
+                                Text("Light", fontSize = 12.sp)
+                            }
+                            SegmentedButton(
+                                selected = settings.darkThemeEnabled,
+                                onClick = { viewModel.onToggleDarkTheme(true) },
+                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            ) {
+                                Text("Dark", fontSize = 12.sp)
+                            }
+                        }
                     },
                 )
 
@@ -376,54 +176,47 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
                 )
 
-                // Row 3: Number of Threads
-                Column {
-                    SettingsRow(
-                        icon = Icons.Filled.Speed,
-                        title = "Number of Threads",
-                        subtitle = "Parallel download threads",
-                        trailing = {
-                            PillChip(
-                                text = "${settings.threadCount} threads",
-                                backgroundColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.primary,
+                // Number of Threads
+                SettingsRow(
+                    icon = Icons.Filled.Speed,
+                    title = "Number of Threads",
+                    subtitle = "${settings.threadCount} threads · Recommended: 4",
+                    trailing = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Slider(
+                                value = settings.threadCount.toFloat(),
+                                onValueChange = { viewModel.onThreadCountChanged(it.toInt()) },
+                                valueRange = MIN_THREAD_COUNT.toFloat()..MAX_THREAD_COUNT.toFloat(),
+                                steps = MAX_THREAD_COUNT - MIN_THREAD_COUNT - 1,
+                                modifier = Modifier.width(130.dp),
                             )
-                        },
-                    )
-
-                    Spacer(Modifier.height(8.dp))
-
-                    Slider(
-                        value = settings.threadCount.toFloat(),
-                        onValueChange = { viewModel.onThreadCountChanged(it.toInt()) },
-                        valueRange = MIN_THREAD_COUNT.toFloat()..MAX_THREAD_COUNT.toFloat(),
-                        steps = MAX_THREAD_COUNT - MIN_THREAD_COUNT - 1,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    Text(
-                        text = "Higher values may speed up downloads but use more bandwidth and CPU. Recommended: 4.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
-                }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "${settings.threadCount}",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.width(24.dp),
+                            )
+                        }
+                    },
+                )
             }
         }
 
-        // ── Group 3: Storage and Support ─────────────────────────────────────
+        // ── Card 3: Storage and Support (§4.7) ────────────────────────────────
         item {
             SettingsGroupCard {
-                // Row 1: Storage Location
+                // Storage Location
                 val storageDisplayName = remember(settings.storageLocationUri) {
-                    val uri = settings.storageLocationUri
-                    if (uri.isNullOrEmpty()) {
-                        "Downloads"
-                    } else {
-                        runCatching {
-                            Uri.parse(uri).lastPathSegment?.substringAfterLast(':') ?: "Downloads"
-                        }.getOrDefault("Downloads")
-                    }
+                    settings.storageLocationUri?.let { uriStr ->
+                        try {
+                            val uri = Uri.parse(uriStr)
+                            val path = uri.path.orEmpty()
+                            if (path.contains(":")) path.substringAfterLast(":") else path
+                        } catch (_: Exception) {
+                            "Custom Folder"
+                        }
+                    } ?: "Downloads (Default)"
                 }
 
                 SettingsRow(
@@ -446,45 +239,11 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
                 )
 
-                // Row 2: Contact Us
-                SettingsRow(
-                    icon = Icons.Filled.Email,
-                    title = "Contact Us",
-                    subtitle = "Send feedback or report an issue",
-                    onClick = {
-                        val subject = context.getString(R.string.contact_subject_format, settings.appVersionName)
-                        val body = context.getString(R.string.contact_body_placeholder) +
-                            "\n\nApp version: ${settings.appVersionName}" +
-                            "\nAndroid version: ${android.os.Build.VERSION.RELEASE}" +
-                            "\nDevice: ${android.os.Build.MODEL}"
-                        val intent = Intent(Intent.ACTION_SENDTO).apply {
-                            data = Uri.parse("mailto:")
-                            putExtra(Intent.EXTRA_EMAIL, arrayOf("support@example.com"))
-                            putExtra(Intent.EXTRA_SUBJECT, subject)
-                            putExtra(Intent.EXTRA_TEXT, body)
-                        }
-                        runCatching { context.startActivity(intent) }
-                    },
-                    trailing = {
-                        Icon(
-                            Icons.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    },
-                )
-
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 12.dp),
-                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                )
-
-                // Row: Updates
+                // Updates
                 SettingsRow(
                     icon = Icons.Filled.SystemUpdate,
                     title = "Updates",
-                    subtitle = "Update yt-dlp, NewPipe, N_m3u8DL-RE & App",
+                    subtitle = "Check for engine and app updates",
                     onClick = onOpenUpdates,
                     trailing = {
                         Icon(
@@ -501,11 +260,32 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
                 )
 
-                // Row 3: About
+                // Contact Us
+                SettingsRow(
+                    icon = Icons.Filled.Mail,
+                    title = "Contact Us",
+                    subtitle = "Send feedback or report an issue",
+                    onClick = { showContactDialog = true },
+                    trailing = {
+                        Icon(
+                            Icons.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
+                )
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 12.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                )
+
+                // About
                 SettingsRow(
                     icon = Icons.Filled.Info,
                     title = "About",
-                    subtitle = "Version ${settings.appVersionName}",
+                    subtitle = "VidGrab v${settings.appVersionName} · Licenses",
                     onClick = { showAboutDialog = true },
                     trailing = {
                         Icon(
@@ -520,104 +300,208 @@ fun SettingsScreen(
         }
     }
 
-    // ── Certificate Installation Instructions Dialog ─────────────────────────
-    if (showCertInstructions) {
-        CertInstallInstructionsDialog(
-            onDismiss = { showCertInstructions = false },
-            onOpenSecuritySettings = {
-                try {
-                    context.startActivity(Intent(AndroidSettings.ACTION_SECURITY_SETTINGS))
-                } catch (_: Exception) {
-                    context.startActivity(Intent(AndroidSettings.ACTION_SETTINGS))
+    // ── Dialogs ──────────────────────────────────────────────────────────
+
+    // Search Engine Dialog
+    if (showSearchEngineDialog) {
+        AlertDialog(
+            onDismissRequest = { showSearchEngineDialog = false },
+            title = { Text("Search engine") },
+            text = {
+                Column {
+                    SearchEngine.entries.forEach { engine ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    viewModel.onSearchEngineChanged(engine)
+                                    showSearchEngineDialog = false
+                                }
+                                .padding(vertical = 12.dp, horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.searchEngine == engine,
+                                onClick = {
+                                    viewModel.onSearchEngineChanged(engine)
+                                    showSearchEngineDialog = false
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(text = engine.displayName, style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
                 }
             },
+            confirmButton = {}
         )
     }
 
-    // ── About Dialog ─────────────────────────────────────────────────────────
+    // Clear Browsing Data Dialog
+    if (showClearDataDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearDataDialog = false },
+            title = { Text("Clear browsing data?") },
+            text = {
+                Text("You'll be signed out of sites in the browser. Your Detected list and downloads aren't affected.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.onClearBrowsingData()
+                        showClearDataDialog = false
+                        Toast.makeText(context, "Browsing data cleared", Toast.LENGTH_SHORT).show()
+                    }
+                ) {
+                    Text("Clear", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDataDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // About Dialog with WebView version
     if (showAboutDialog) {
         AlertDialog(
             onDismissRequest = { showAboutDialog = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Filled.Info,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(24.dp),
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text("About VidGrab", fontWeight = FontWeight.Bold)
-                }
-            },
+            title = { Text("About VidGrab") },
             text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        "VidGrab Video Downloader",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        "Version: ${settings.appVersionName}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
-
-                    Text(
-                        "Engines & Libraries:",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        "• yt-dlp & NewPipe Extractor (Media extraction)\n" +
-                        "• FFmpeg (Demuxing & lossless stream copy)\n" +
-                        "• OkHttp (Concurrent chunk downloading)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
-
-                    Text(
-                        "Privacy First:",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        "VidGrab processes everything on-device. No telemetry, no external tracking.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("VidGrab v${settings.appVersionName}", fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(4.dp))
+                    Text("Components & Engine Versions:", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Text("• yt-dlp: Embedded Python runtime (0.18.1)", fontSize = 12.sp)
+                    Text("• NewPipe Extractor: v0.27.0", fontSize = 12.sp)
+                    Text("• N_m3u8DL-RE: arm64-v8a binary", fontSize = 12.sp)
+                    Text("• FFmpeg: LGPL muxer binary", fontSize = 12.sp)
+                    Text("• WebView: ${viewModel.getWebViewVersion()}", fontSize = 12.sp)
                 }
             },
             confirmButton = {
                 TextButton(onClick = { showAboutDialog = false }) {
                     Text("Close")
                 }
+            }
+        )
+    }
+
+    // Contact Us Dialog
+    if (showContactDialog) {
+        var subject by remember { mutableStateOf("App Feedback — v${settings.appVersionName}") }
+        var body by remember { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = { showContactDialog = false },
+            title = { Text("Contact Us") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = subject,
+                        onValueChange = { subject = it },
+                        label = { Text("Subject") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = body,
+                        onValueChange = { body = it },
+                        label = { Text("Describe the issue or suggestion...") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 4
+                    )
+                }
             },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val mailIntent = Intent(Intent.ACTION_SENDTO).apply {
+                            data = Uri.parse("mailto:")
+                            putExtra(Intent.EXTRA_SUBJECT, subject)
+                            putExtra(
+                                Intent.EXTRA_TEXT,
+                                "$body\n\nApp: VidGrab v${settings.appVersionName}\nAndroid: ${android.os.Build.VERSION.RELEASE}\nDevice: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}"
+                            )
+                        }
+                        try {
+                            context.startActivity(mailIntent)
+                        } catch (_: Exception) {}
+                        showContactDialog = false
+                    },
+                    enabled = body.isNotBlank()
+                ) {
+                    Text("Send")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showContactDialog = false }) {
+                    Text("Cancel")
+                }
+            }
         )
     }
 }
 
-/**
- * Reusable grouped card container for Settings (§7).
- */
 @Composable
-private fun SettingsGroupCard(
-    modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit,
+private fun OldCertificateCard(
+    onOpenSecuritySettings: () -> Unit,
+    onDismiss: () -> Unit
 ) {
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xFFFDF1DC),
+        border = BorderStroke(1.dp, Color(0xFFF2A12E).copy(alpha = 0.4f))
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Remove the old certificate",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF8A5A00)
+            )
+
+            Text(
+                text = "VidGrab no longer needs its certificate. Remove \"VidGrab Local CA\" in Android Settings: Security & privacy → More security & privacy → Encryption & credentials → User credentials.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color(0xFF8A5A00)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text("Dismiss", color = Color(0xFF8A5A00))
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                FilledTonalButton(
+                    onClick = onOpenSecuritySettings,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = Color(0xFF8A5A00).copy(alpha = 0.15f),
+                        contentColor = Color(0xFF8A5A00)
+                    )
+                ) {
+                    Text("Open security settings")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsGroupCard(content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        shadowElevation = 2.dp,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -626,9 +510,6 @@ private fun SettingsGroupCard(
     }
 }
 
-/**
- * 64dp high setting row with a 40dp icon circle, title, subtitle, and trailing control.
- */
 @Composable
 private fun SettingsRow(
     icon: ImageVector,
@@ -637,20 +518,18 @@ private fun SettingsRow(
     onClick: (() -> Unit)? = null,
     trailing: @Composable () -> Unit,
 ) {
-    val clickableModifier = if (onClick != null) {
-        Modifier.clickable(onClick = onClick)
-    } else {
+    val rowModifier = if (onClick != null) {
         Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    } else {
+        Modifier.fillMaxWidth()
     }
 
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(clickableModifier)
-            .padding(vertical = 4.dp),
+        modifier = rowModifier,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 40dp circle in Primary container
         Box(
             modifier = Modifier
                 .size(40.dp)
@@ -662,21 +541,18 @@ private fun SettingsRow(
                 imageVector = icon,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(20.dp),
             )
         }
 
         Spacer(Modifier.width(14.dp))
 
-        // Title and Subtitle
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium,
+                fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
             if (subtitle != null) {
                 Spacer(Modifier.height(2.dp))
@@ -690,148 +566,7 @@ private fun SettingsRow(
             }
         }
 
-        Spacer(Modifier.width(12.dp))
-
-        // Trailing control
+        Spacer(Modifier.width(8.dp))
         trailing()
-    }
-}
-
-/**
- * Segmented control for Light / Dark mode toggle matching spec §7 & §10.
- */
-@Composable
-private fun ThemeSegmentedControl(
-    isDark: Boolean,
-    onSelectDark: (Boolean) -> Unit,
-) {
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = Modifier.height(36.dp),
-    ) {
-        Row(
-            modifier = Modifier.padding(3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // Light option
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(17.dp))
-                    .background(if (!isDark) MaterialTheme.colorScheme.surface else Color.Transparent)
-                    .clickable { onSelectDark(false) }
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "Light",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = if (!isDark) FontWeight.Bold else FontWeight.Normal,
-                    color = if (!isDark) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            // Dark option
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(17.dp))
-                    .background(if (isDark) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                    .clickable { onSelectDark(true) }
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "Dark",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = if (isDark) FontWeight.Bold else FontWeight.Normal,
-                    color = if (isDark) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CertInstallInstructionsDialog(
-    onDismiss: () -> Unit,
-    onOpenSecuritySettings: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(8.dp))
-                Text("Install VidGrab Certificate")
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    "Follow these steps to install the VidGrab CA certificate:",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-
-                InstructionStep(1, "Tap \"Save Cert\" to save VidGrab_CA.cer to Downloads")
-                InstructionStep(2, "Open phone Settings → Security & Privacy")
-                InstructionStep(3, "Find \"Encryption & Credentials\" or \"More security settings\"")
-                InstructionStep(4, "Tap \"Install a certificate\" → \"CA certificate\"")
-                InstructionStep(5, "Tap \"Install anyway\" on the warning dialog")
-                InstructionStep(6, "Select the VidGrab_CA.cer file from Downloads")
-
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-
-                Text(
-                    "Note: Standard DNS detection already works without this certificate. " +
-                    "This certificate is only needed if you want deep HTTPS traffic inspection on supported browsers.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        },
-        confirmButton = {
-            Button(onClick = onOpenSecuritySettings) {
-                Text("Open Settings")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Done")
-            }
-        },
-    )
-}
-
-@Composable
-private fun InstructionStep(stepNumber: Int, instruction: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.Top,
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.primaryContainer,
-            modifier = Modifier.size(24.dp),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Text(
-                    text = "$stepNumber",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-        }
-        Spacer(Modifier.width(10.dp))
-        Text(
-            text = instruction,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(top = 2.dp),
-        )
     }
 }

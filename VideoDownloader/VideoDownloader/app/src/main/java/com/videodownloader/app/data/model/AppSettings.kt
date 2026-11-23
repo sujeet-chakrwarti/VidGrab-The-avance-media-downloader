@@ -1,21 +1,30 @@
 package com.videodownloader.app.data.model
 
-/** Row in the Apps-to-Monitor picker (§3.2). */
-data class MonitoredApp(
-    val packageName: String,
-    val label: String,
-    val isSelected: Boolean,
-    val isKnownUnreliable: Boolean = false, // certificate-pinning apps (e.g. YouTube), §7
-)
+import java.net.URLEncoder
+
+enum class SearchEngine(val displayName: String, val searchUrlTemplate: String) {
+    GOOGLE("Google", "https://www.google.com/search?q=%s"),
+    DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/?q=%s"),
+    BING("Bing", "https://www.bing.com/search?q=%s");
+
+    fun buildSearchUrl(query: String): String {
+        val encoded = try {
+            URLEncoder.encode(query, "UTF-8")
+        } catch (_: Exception) {
+            query
+        }
+        return String.format(searchUrlTemplate, encoded)
+    }
+}
 
 data class AppSettings(
     val darkThemeEnabled: Boolean = false,          // §4.7 Theme — light is default
-    val backgroundFetchingEnabled: Boolean = true,   // Default to enabled for immediate detection
-    val monitoredPackageNames: Set<String> = setOf("com.android.chrome", "com.google.android.youtube"),
     val multiAudioTrackEnabled: Boolean = false,      // §4.7 Multiple Audio Tracks
     val threadCount: Int = 4,                         // §4.7 Number of Threads, range 1-32
     val storageLocationUri: String? = null,           // §4.7 Storage Location (SAF tree URI)
     val appVersionName: String = "1.0.0",
+    val searchEngine: SearchEngine = SearchEngine.GOOGLE, // §4.7 Browser search engine
+    val oldCertDismissed: Boolean = false,            // §4.7 Dismissed old cert card
 )
 
 const val MIN_THREAD_COUNT = 1

@@ -6,14 +6,19 @@ import android.content.Context
 import android.os.Build
 
 const val CHANNEL_DOWNLOAD_PROGRESS = "download_progress"
-const val CHANNEL_VIDEO_DETECTED = "video_detected"
 const val CHANNEL_DOWNLOAD_COMPLETE = "download_complete"
-const val CHANNEL_VPN_SERVICE = "vpn_service"
+const val CHANNEL_UPDATES = "updates"
 
-/** Creates the four channels from §5, called once from Application.onCreate(). */
+// Legacy V2 channel IDs — deleted on first V3 launch.
+private val LEGACY_CHANNELS = listOf("video_detected", "vpn_service")
+
+/** Creates V3 channels and removes defunct V2 ones. Called once from Application.onCreate(). */
 fun registerNotificationChannels(context: Context) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val manager = context.getSystemService(NotificationManager::class.java)
+
+    // --- V3 migration: delete old V2 channels if they still exist ---
+    LEGACY_CHANNELS.forEach { id -> manager.deleteNotificationChannel(id) }
 
     manager.createNotificationChannel(
         NotificationChannel(
@@ -22,23 +27,12 @@ fun registerNotificationChannels(context: Context) {
     )
     manager.createNotificationChannel(
         NotificationChannel(
-            CHANNEL_VIDEO_DETECTED, "Video Detected", NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Video stream detected in monitored apps"
-            enableVibration(true)
-            lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
-            setBypassDnd(true)
-            setShowBadge(true)
-        }
-    )
-    manager.createNotificationChannel(
-        NotificationChannel(
             CHANNEL_DOWNLOAD_COMPLETE, "Download Complete", NotificationManager.IMPORTANCE_DEFAULT
         )
     )
     manager.createNotificationChannel(
         NotificationChannel(
-            CHANNEL_VPN_SERVICE, "Background Fetching Active", NotificationManager.IMPORTANCE_LOW
+            CHANNEL_UPDATES, "App Updates", NotificationManager.IMPORTANCE_DEFAULT
         )
     )
 }

@@ -1,6 +1,9 @@
 package com.videodownloader.app.data.local
 
 import androidx.room.*
+import com.videodownloader.app.data.browser.CaptureKindConverter
+import com.videodownloader.app.data.browser.CapturedVideo
+import com.videodownloader.app.data.browser.CapturedVideoDao
 import com.videodownloader.app.data.model.DownloadStatus
 import kotlinx.coroutines.flow.Flow
 
@@ -61,8 +64,13 @@ interface DownloadDao {
     suspend fun markStaleActiveAsPaused()
 }
 
-@Database(entities = [DownloadItemEntity::class], version = 1, exportSchema = false)
-@TypeConverters(Converters::class)
+@Database(
+    entities = [DownloadItemEntity::class, CapturedVideo::class],
+    version = 2,
+    exportSchema = false
+)
+@TypeConverters(Converters::class, CaptureKindConverter::class)
 abstract class DownloadDatabase : RoomDatabase() {
     abstract fun downloadDao(): DownloadDao
+    abstract fun capturedVideoDao(): CapturedVideoDao
 }

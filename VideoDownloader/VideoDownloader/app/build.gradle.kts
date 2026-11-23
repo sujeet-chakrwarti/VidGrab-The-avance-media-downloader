@@ -11,7 +11,7 @@ android {
 
     defaultConfig {
         applicationId = "com.videodownloader.app"
-        minSdk = 24 // VpnService + per-app cert trust behavior referenced in spec assumes API 24+
+        minSdk = 26
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0"
@@ -100,8 +100,8 @@ dependencies {
     // --- Image loading (thumbnails in Download Manager) ---
     implementation("io.coil-kt:coil-compose:2.6.0")
 
-    // --- BouncyCastle (CA certificate generation for VPN/background sniffing §3) ---
-    implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
+    // --- Encrypted header storage ---
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

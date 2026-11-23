@@ -27,3 +27,7 @@ out/
 # OS generated
 .DS_Store
 Thumbs.db
+
+# Certificate files (V2 leftover)
+*.p12
+*.crt

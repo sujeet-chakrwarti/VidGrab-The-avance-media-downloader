@@ -41,7 +41,10 @@ import com.videodownloader.app.util.SimpleViewModelFactory
 import com.videodownloader.app.util.currentApp
 
 @Composable
-fun HomeScreen(onFetched: (String) -> Unit) {
+fun HomeScreen(
+    onFetched: (String) -> Unit,
+    onOpenInBrowser: (String) -> Unit = {}
+) {
     val app = currentApp()
     val viewModel: HomeViewModel = viewModel(
         factory = SimpleViewModelFactory { HomeViewModel(it.downloadRouter, it.fetchResultCache) }.also { SimpleViewModelFactory.appRef = app }
@@ -189,6 +192,36 @@ fun HomeScreen(onFetched: (String) -> Unit) {
                 onClick = { viewModel.onFetch(onSuccess = onFetched) },
             )
 
+            Spacer(Modifier.height(12.dp))
+
+            // ── Open in Browser Button (§4.1 secondary button, 12dp below Fetch) ──
+            OutlinedButton(
+                onClick = { onOpenInBrowser(state.url) },
+                enabled = !state.isFetching,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp),
+                shape = CircleShape,
+                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.primary
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Public,
+                    contentDescription = "Open in Browser",
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Open in Browser",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp
+                    )
+                )
+            }
+
             // Error display card if fetch failed
             state.errorMessage?.let { error ->
                 Spacer(Modifier.height(12.dp))
@@ -284,6 +317,11 @@ fun HomeScreen(onFetched: (String) -> Unit) {
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        Text(
+                            text = "Advanced options apply to Fetch only. Open in Browser ignores them.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         AdvancedFormField(
                             label = "Origin",
                             value = state.origin,

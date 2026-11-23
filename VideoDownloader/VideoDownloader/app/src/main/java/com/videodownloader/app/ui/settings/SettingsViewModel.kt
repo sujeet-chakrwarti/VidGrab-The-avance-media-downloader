@@ -1,24 +1,24 @@
 package com.videodownloader.app.ui.settings
 
 import android.content.Context
-import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
+import android.os.Build
+import android.webkit.WebView
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.webkit.WebViewCompat
 import com.videodownloader.app.data.model.AppSettings
+import com.videodownloader.app.data.model.SearchEngine
 import com.videodownloader.app.data.repository.SettingsRepository
-import com.videodownloader.app.data.vpn.CertificateManager
-import com.videodownloader.app.data.vpn.SniffVpnService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.security.KeyStore
+import java.security.cert.X509Certificate
 
 class SettingsViewModel(
     private val repository: SettingsRepository,
@@ -28,141 +28,43 @@ class SettingsViewModel(
     val settings: StateFlow<AppSettings> = repository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
 
-    private val _vpnError = MutableStateFlow<String?>(null)
-    val vpnError: StateFlow<String?> = _vpnError.asStateFlow()
-
-    /** True after the cert is saved to Downloads. */
-    private val _certExported = MutableStateFlow(false)
-    val certExported: StateFlow<Boolean> = _certExported.asStateFlow()
-
-    /** Status message after cert export attempt. */
-    private val _certStatus = MutableStateFlow<String?>(null)
-    val certStatus: StateFlow<String?> = _certStatus.asStateFlow()
-
-    private val certManager = CertificateManager(appContext)
+    private val _isOldCertPresent = MutableStateFlow(false)
+    val isOldCertPresent: StateFlow<Boolean> = _isOldCertPresent.asStateFlow()
 
     init {
-        // Check if cert was already exported
-        viewModelScope.launch(Dispatchers.IO) {
-            _certExported.value = certManager.isCertExportedToDownloads()
-        }
+        checkOldCertificate()
+    }
 
-        // Auto-sync VPN service when monitored packages or background fetching status change
-        viewModelScope.launch {
-            var prevEnabled: Boolean? = null
-            var prevPackages: Set<String>? = null
-            repository.settingsFlow.collect { s ->
-                val changed = s.backgroundFetchingEnabled != prevEnabled || s.monitoredPackageNames != prevPackages
-                if (changed && prevEnabled != null) {
-                    if (s.backgroundFetchingEnabled) {
-                        startVpnService()
-                    } else {
-                        stopVpnService()
+    private fun checkOldCertificate() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val present = try {
+                val ks = KeyStore.getInstance("AndroidCAStore").apply { load(null) }
+                var found = false
+                val aliases = ks.aliases()
+                while (aliases.hasMoreElements()) {
+                    val alias = aliases.nextElement()
+                    if (alias.startsWith("user:")) {
+                        val cert = ks.getCertificate(alias) as? X509Certificate
+                        if (cert?.subjectDN?.name?.contains("VidGrab") == true) {
+                            found = true
+                            break
+                        }
                     }
                 }
-                prevEnabled = s.backgroundFetchingEnabled
-                prevPackages = s.monitoredPackageNames
+                found
+            } catch (_: Exception) {
+                false
             }
+            _isOldCertPresent.value = present
         }
-    }
-
-    /**
-     * §3.4: another VPN app already active blocks Background Fetching.
-     * Queries ConnectivityManager for active VPN transport not owned by this app.
-     */
-    fun isAnotherVpnActive(): Boolean {
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return false
-        val activeNetwork = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
-        // If a VPN transport is detected, check if it's ours
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-            // If background fetching is enabled, the VPN is likely ours
-            // If it's disabled, the VPN belongs to another app
-            return !settings.value.backgroundFetchingEnabled
-        }
-        return false
-    }
-
-    fun onToggleBackgroundFetching(enabled: Boolean) = viewModelScope.launch {
-        repository.setBackgroundFetching(enabled)
-        if (enabled) {
-            startVpnService()
-        } else {
-            stopVpnService()
-        }
-    }
-
-    private suspend fun startVpnService() {
-        val currentSettings = repository.settingsFlow.first()
-        val monitoredPackages = currentSettings.monitoredPackageNames.toList()
-
-        if (monitoredPackages.isEmpty()) {
-            _vpnError.value = "No apps selected to monitor. Add apps in 'Apps to Monitor' first."
-            stopVpnService()
-            return
-        }
-
-        val intent = Intent(appContext, SniffVpnService::class.java).apply {
-            putStringArrayListExtra(
-                SniffVpnService.EXTRA_MONITORED_PACKAGES,
-                ArrayList(monitoredPackages)
-            )
-        }
-        try {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                appContext.startForegroundService(intent)
-            } else {
-                appContext.startService(intent)
-            }
-            _vpnError.value = null
-        } catch (e: Exception) {
-            _vpnError.value = "Failed to start VPN service: ${e.message}"
-        }
-    }
-
-    private fun stopVpnService() {
-        val intent = Intent(appContext, SniffVpnService::class.java)
-        appContext.stopService(intent)
-        _vpnError.value = null
-    }
-
-    fun clearVpnError() {
-        _vpnError.value = null
-    }
-
-    // ─── Certificate ─────────────────────────────────────────────────────
-
-    /**
-     * Generate the CA cert, export it to Downloads as VidGrab_CA.cer,
-     * and update status.
-     */
-    fun exportCertificate() = viewModelScope.launch(Dispatchers.IO) {
-        _certStatus.value = "Generating certificate…"
-        try {
-            certManager.ensureCaGenerated()
-            val fileName = certManager.exportCertToDownloads()
-            if (fileName != null) {
-                _certExported.value = true
-                _certStatus.value = "Certificate saved to Downloads/$fileName"
-            } else {
-                _certStatus.value = "Failed to save certificate to Downloads"
-            }
-        } catch (e: Exception) {
-            _certStatus.value = "Error: ${e.message}"
-        }
-    }
-
-    fun clearCertStatus() { _certStatus.value = null }
-
-    // ─── Other settings ──────────────────────────────────────────────────
-
-    fun onToggleMultiAudio(enabled: Boolean) = viewModelScope.launch {
-        repository.setMultiAudioTrack(enabled)
     }
 
     fun onToggleDarkTheme(enabled: Boolean) = viewModelScope.launch {
         repository.setDarkTheme(enabled)
+    }
+
+    fun onToggleMultiAudio(enabled: Boolean) = viewModelScope.launch {
+        repository.setMultiAudioTrack(enabled)
     }
 
     fun onThreadCountChanged(count: Int) = viewModelScope.launch {
@@ -171,5 +73,29 @@ class SettingsViewModel(
 
     fun onStorageLocationChanged(uri: String) = viewModelScope.launch {
         repository.setStorageLocationUri(uri)
+    }
+
+    fun onSearchEngineChanged(engine: SearchEngine) = viewModelScope.launch {
+        repository.setSearchEngine(engine)
+    }
+
+    fun onClearBrowsingData() {
+        repository.clearBrowsingData()
+    }
+
+    fun onDismissOldCertCard() = viewModelScope.launch {
+        repository.setOldCertDismissed(true)
+    }
+
+    fun getWebViewVersion(): String {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WebView.getCurrentWebViewPackage()?.versionName ?: "System default"
+            } else {
+                WebViewCompat.getCurrentWebViewPackage(appContext)?.versionName ?: "System default"
+            }
+        } catch (_: Exception) {
+            "System default"
+        }
     }
 }

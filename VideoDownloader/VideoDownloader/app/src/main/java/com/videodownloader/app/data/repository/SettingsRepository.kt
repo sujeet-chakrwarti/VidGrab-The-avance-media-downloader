@@ -1,10 +1,13 @@
 package com.videodownloader.app.data.repository
 
 import android.content.Context
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import com.videodownloader.app.data.model.AppSettings
 import com.videodownloader.app.data.model.DEFAULT_THREAD_COUNT
+import com.videodownloader.app.data.model.SearchEngine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -15,34 +18,32 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val DARK_THEME = booleanPreferencesKey("dark_theme_enabled")
-        val BACKGROUND_FETCHING = booleanPreferencesKey("background_fetching_enabled")
-        val MONITORED_PACKAGES = stringSetPreferencesKey("monitored_packages")
         val MULTI_AUDIO = booleanPreferencesKey("multi_audio_track_enabled")
         val THREAD_COUNT = intPreferencesKey("thread_count")
         val STORAGE_URI = stringPreferencesKey("storage_location_uri")
+        val SEARCH_ENGINE = stringPreferencesKey("search_engine")
+        val OLD_CERT_DISMISSED = booleanPreferencesKey("old_cert_dismissed")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
+        val engineStr = prefs[Keys.SEARCH_ENGINE]
+        val engine = if (engineStr != null) {
+            try { SearchEngine.valueOf(engineStr) } catch (_: Exception) { SearchEngine.GOOGLE }
+        } else {
+            SearchEngine.GOOGLE
+        }
         AppSettings(
             darkThemeEnabled = prefs[Keys.DARK_THEME] ?: false,
-            backgroundFetchingEnabled = prefs[Keys.BACKGROUND_FETCHING] ?: false,
-            monitoredPackageNames = prefs[Keys.MONITORED_PACKAGES] ?: emptySet(),
             multiAudioTrackEnabled = prefs[Keys.MULTI_AUDIO] ?: false,
             threadCount = prefs[Keys.THREAD_COUNT] ?: DEFAULT_THREAD_COUNT,
             storageLocationUri = prefs[Keys.STORAGE_URI],
+            searchEngine = engine,
+            oldCertDismissed = prefs[Keys.OLD_CERT_DISMISSED] ?: false,
         )
     }
 
     suspend fun setDarkTheme(enabled: Boolean) {
         context.dataStore.edit { it[Keys.DARK_THEME] = enabled }
-    }
-
-    suspend fun setBackgroundFetching(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.BACKGROUND_FETCHING] = enabled }
-    }
-
-    suspend fun setMonitoredPackages(packages: Set<String>) {
-        context.dataStore.edit { it[Keys.MONITORED_PACKAGES] = packages }
     }
 
     suspend fun setMultiAudioTrack(enabled: Boolean) {
@@ -55,5 +56,33 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setStorageLocationUri(uri: String) {
         context.dataStore.edit { it[Keys.STORAGE_URI] = uri }
+    }
+
+    suspend fun setSearchEngine(engine: SearchEngine) {
+        context.dataStore.edit { it[Keys.SEARCH_ENGINE] = engine.name }
+    }
+
+    suspend fun setOldCertDismissed(dismissed: Boolean) {
+        context.dataStore.edit { it[Keys.OLD_CERT_DISMISSED] = dismissed }
+    }
+
+    /** Clears browser cookies, web storage, and cache (§4.7 Clear browsing data). */
+    fun clearBrowsingData() {
+        try {
+            val cookieManager = CookieManager.getInstance()
+            cookieManager.removeAllCookies(null)
+            cookieManager.flush()
+        } catch (_: Exception) {}
+
+        try {
+            WebStorage.getInstance().deleteAllData()
+        } catch (_: Exception) {}
+
+        try {
+            val webViewCache = context.cacheDir.resolve("WebView")
+            if (webViewCache.exists()) {
+                webViewCache.deleteRecursively()
+            }
+        } catch (_: Exception) {}
     }
 }
