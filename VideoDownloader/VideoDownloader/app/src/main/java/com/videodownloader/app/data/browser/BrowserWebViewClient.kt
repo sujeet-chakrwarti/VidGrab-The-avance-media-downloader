@@ -17,6 +17,7 @@ import android.webkit.WebViewClient
  */
 class BrowserWebViewClient(
     private val detector: MediaDetector,
+    private val userAgentProvider: () -> String = { "" },
     private val onPageUrlChanged: (String) -> Unit,
     private val onPageTitleChanged: (String) -> Unit,
     private val onLoadingStateChanged: (Boolean) -> Unit,
@@ -25,6 +26,7 @@ class BrowserWebViewClient(
     private val onPageErrorEncountered: (String) -> Unit
 ) : WebViewClient() {
 
+    @Volatile
     private var currentUrl: String = ""
 
     override fun shouldInterceptRequest(
@@ -45,9 +47,13 @@ class BrowserWebViewClient(
             }
         } catch (_: Exception) {}
 
-        headers["User-Agent"] = view.settings.userAgentString ?: ""
-        if (!headers.containsKey("Referer") && currentUrl.isNotEmpty()) {
-            headers["Referer"] = currentUrl
+        val ua = if (headers.containsKey("User-Agent")) headers["User-Agent"] else userAgentProvider()
+        if (!ua.isNullOrEmpty()) {
+            headers["User-Agent"] = ua
+        }
+        val topUrl = currentUrl
+        if (!headers.containsKey("Referer") && topUrl.isNotEmpty()) {
+            headers["Referer"] = topUrl
         }
 
         // Rule B1: classify and return null immediately. No blocking, no I/O on this thread.
@@ -55,7 +61,7 @@ class BrowserWebViewClient(
             requestUrl = requestUrl,
             method = method,
             headers = headers,
-            topFrameUrl = currentUrl
+            topFrameUrl = topUrl
         )
 
         return null

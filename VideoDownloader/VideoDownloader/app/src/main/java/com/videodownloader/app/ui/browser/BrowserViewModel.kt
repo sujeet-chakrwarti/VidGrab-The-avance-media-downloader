@@ -71,7 +71,9 @@ class BrowserViewModel(
 
         session.webView.webViewClient = BrowserWebViewClient(
             detector = session.detector,
+            userAgentProvider = { session.currentUserAgent },
             onPageUrlChanged = { newUrl ->
+                session.currentUrl = newUrl
                 _uiState.update {
                     it.copy(
                         url = newUrl,

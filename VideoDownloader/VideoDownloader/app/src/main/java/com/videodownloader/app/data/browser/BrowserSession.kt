@@ -24,6 +24,12 @@ class BrowserSession(context: Context) {
     var isDesktopMode: Boolean = false
         private set
 
+    val currentUserAgent: String
+        get() = if (isDesktopMode) desktopUserAgent else defaultMobileUserAgent
+
+    @Volatile
+    var currentUrl: String = ""
+
     @SuppressLint("SetJavaScriptEnabled")
     val webView: WebView = WebView(contextWrapper).apply {
         settings.apply {
@@ -63,7 +69,7 @@ class BrowserSession(context: Context) {
     }
 
     init {
-        pageHook.attach(webView) { webView.url ?: "" }
+        pageHook.attach(webView) { currentUrl }
     }
 
     fun updateContext(newContext: Context) {

@@ -151,10 +151,14 @@ private fun AppScaffold(
                 kotlinx.coroutines.delay(50)
             }
             runCatching {
-                navController.navigate(route) {
-                    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                    launchSingleTop = true
-                    restoreState = true
+                if (route.startsWith("browser")) {
+                    navController.navigate(route)
+                } else {
+                    navController.navigate(route) {
+                        popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
                 }
             }.onFailure {
                 android.util.Log.w("MainActivity", "Failed to navigate to $route: ${it.message}")

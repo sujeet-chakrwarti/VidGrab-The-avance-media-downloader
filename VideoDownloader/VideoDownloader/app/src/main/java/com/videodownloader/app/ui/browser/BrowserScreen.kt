@@ -28,7 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -90,7 +90,10 @@ fun BrowserScreen(
 
     // Handle system back
     BackHandler {
-        if (!viewModel.goBack()) {
+        if (isAddressEditing) {
+            isAddressEditing = false
+            focusManager.clearFocus()
+        } else if (!viewModel.goBack()) {
             onClose()
         }
     }
@@ -165,8 +168,17 @@ fun BrowserScreen(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .focusRequester(focusRequester)
-                                                .onFocusChanged { state ->
-                                                    isAddressEditing = state.isFocused
+                                                .onKeyEvent { keyEvent ->
+                                                    if (keyEvent.type == KeyEventType.KeyUp &&
+                                                        (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
+                                                    ) {
+                                                        focusManager.clearFocus()
+                                                        isAddressEditing = false
+                                                        viewModel.loadInput(addressInput)
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
                                                 },
                                             textStyle = TextStyle(
                                                 color = MaterialTheme.colorScheme.onSurface,
@@ -183,6 +195,22 @@ fun BrowserScreen(
                                         )
 
                                         if (addressInput.isNotEmpty()) {
+                                            IconButton(
+                                                onClick = {
+                                                    focusManager.clearFocus()
+                                                    isAddressEditing = false
+                                                    viewModel.loadInput(addressInput)
+                                                },
+                                                modifier = Modifier.size(24.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.ArrowForward,
+                                                    contentDescription = "Go",
+                                                    modifier = Modifier.size(16.dp),
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.width(4.dp))
                                             IconButton(
                                                 onClick = { addressInput = "" },
                                                 modifier = Modifier.size(24.dp)
