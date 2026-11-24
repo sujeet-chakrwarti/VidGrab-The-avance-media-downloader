@@ -77,13 +77,51 @@ class ShareReceiverActivity : ComponentActivity() {
             val targetUrl = sharedUrl
 
             VideoDownloaderTheme(darkTheme = settings.darkThemeEnabled) {
-                var currentStep by remember { mutableStateOf(ShareStep.CHOOSER) }
+                val directQuickDownload = intent?.getBooleanExtra("direct_quick_download", true) ?: true
+                var currentStep by remember {
+                    mutableStateOf(if (directQuickDownload) ShareStep.QUICK_DOWNLOAD else ShareStep.CHOOSER)
+                }
                 var fetchResult by remember { mutableStateOf<FetchResult?>(null) }
                 var isFetching by remember { mutableStateOf(false) }
                 var errorMessage by remember { mutableStateOf<String?>(null) }
 
+                fun startFetch(url: String) {
+                    if (isFetching || fetchResult != null) return
+                    isFetching = true
+                    errorMessage = null
+                    lifecycleScope.launch {
+                        try {
+                            val res = app.downloadRouter.fetch(url, RequestHeaders())
+                            when (res) {
+                                is RouteResult.Fetched -> {
+                                    fetchResult = res.result
+                                }
+                                is RouteResult.ExtractorError -> {
+                                    errorMessage = res.rawMessage
+                                }
+                                RouteResult.EmptyFormatList -> {
+                                    errorMessage = "No downloadable streams found"
+                                }
+                                RouteResult.UnrecognizedLink -> {
+                                    errorMessage = "Couldn't recognize this link"
+                                }
+                            }
+                        } catch (e: Exception) {
+                            errorMessage = e.message ?: "Failed to fetch media formats"
+                        } finally {
+                            isFetching = false
+                        }
+                    }
+                }
+
+                LaunchedEffect(targetUrl, currentStep) {
+                    if (!targetUrl.isNullOrBlank() && currentStep == ShareStep.QUICK_DOWNLOAD && fetchResult == null && !isFetching) {
+                        startFetch(targetUrl)
+                    }
+                }
+
                 BackHandler {
-                    if (currentStep == ShareStep.QUICK_DOWNLOAD) {
+                    if (currentStep == ShareStep.QUICK_DOWNLOAD && !directQuickDownload) {
                         currentStep = ShareStep.CHOOSER
                     } else {
                         finish()
@@ -116,30 +154,7 @@ class ShareReceiverActivity : ComponentActivity() {
                                             isMediaFile = isMediaFile,
                                             onQuickDownload = {
                                                 currentStep = ShareStep.QUICK_DOWNLOAD
-                                                isFetching = true
-                                                lifecycleScope.launch {
-                                                    try {
-                                                        val res = app.downloadRouter.fetch(targetUrl, RequestHeaders())
-                                                        when (res) {
-                                                            is RouteResult.Fetched -> {
-                                                                fetchResult = res.result
-                                                            }
-                                                            is RouteResult.ExtractorError -> {
-                                                                errorMessage = res.rawMessage
-                                                            }
-                                                            RouteResult.EmptyFormatList -> {
-                                                                errorMessage = "No downloadable streams found"
-                                                            }
-                                                            RouteResult.UnrecognizedLink -> {
-                                                                errorMessage = "Couldn't recognize this link"
-                                                            }
-                                                        }
-                                                    } catch (e: Exception) {
-                                                        errorMessage = e.message ?: "Failed to fetch media formats"
-                                                    } finally {
-                                                        isFetching = false
-                                                    }
-                                                }
+                                                startFetch(targetUrl)
                                             },
                                             onOpenInBrowser = {
                                                 val mainIntent = Intent(this@ShareReceiverActivity, MainActivity::class.java).apply {
@@ -205,19 +220,19 @@ class ShareReceiverActivity : ComponentActivity() {
             }
         }
     }
+}
 
-    private fun extractUrl(text: String): String? {
-        val regex = Regex("https?://[a-zA-Z0-9.-]+(?:/[^\\s]*)?")
-        return regex.find(text)?.value
-    }
+internal fun extractUrl(text: String): String? {
+    val regex = Regex("https?://[a-zA-Z0-9.-]+(?:/[^\\s]*)?")
+    return regex.find(text)?.value
+}
 
-    private fun isDirectMediaOrManifest(url: String): Boolean {
-        val lower = url.lowercase()
-        val path = try { Uri.parse(url).path?.lowercase() ?: "" } catch (_: Exception) { "" }
-        if (lower.contains(".m3u8") || lower.contains(".mpd")) return true
-        val extensions = listOf(".mp4", ".m4v", ".webm", ".mkv", ".mov", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac")
-        return extensions.any { path.endsWith(it) }
-    }
+internal fun isDirectMediaOrManifest(url: String): Boolean {
+    val lower = url.lowercase()
+    val path = try { Uri.parse(url).path?.lowercase() ?: "" } catch (_: Exception) { "" }
+    if (lower.contains(".m3u8") || lower.contains(".mpd")) return true
+    val extensions = listOf(".mp4", ".m4v", ".webm", ".mkv", ".mov", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac")
+    return extensions.any { path.endsWith(it) }
 }
 
 @Composable

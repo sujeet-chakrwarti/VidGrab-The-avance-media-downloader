@@ -34,10 +34,13 @@
             </intent-filter>
         </activity>
 
-        <!-- §4.4 Share-Intent Quick Popup entry point -->
+        <!-- §4.4 Share Target 1: Quick Download by VidGrab -->
         <activity
             android:name=".ui.quickpopup.ShareReceiverActivity"
             android:exported="true"
+            android:label="@string/share_quick_download_label"
+            android:icon="@drawable/ic_share_quick_download"
+            android:roundIcon="@drawable/ic_share_quick_download"
             android:theme="@style/Theme.VideoDownloader.Dialog"
             android:excludeFromRecents="true"
             android:launchMode="singleTop">
@@ -45,7 +48,29 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
-            <intent-filter>
+            <intent-filter
+                android:label="@string/share_quick_download_label"
+                android:icon="@drawable/ic_share_quick_download">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="text/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- §4.4 Share Target 2: Browser by VidGrab -->
+        <activity
+            android:name=".ui.quickpopup.ShareToBrowserActivity"
+            android:exported="true"
+            android:label="@string/share_browser_label"
+            android:icon="@drawable/ic_share_browser"
+            android:roundIcon="@drawable/ic_share_browser"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:excludeFromRecents="true"
+            android:noHistory="true">
+            <intent-filter
+                android:label="@string/share_browser_label"
+                android:icon="@drawable/ic_share_browser">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />

@@ -29,6 +29,8 @@
 
     <!-- §4.4 Quick popup -->
     <string name="quick_download_title">Quick Download</string>
+    <string name="share_quick_download_label">Quick download by VidGrab</string>
+    <string name="share_browser_label">Browser by VidGrab</string>
 
     <!-- §4.5 Background-detection notification -->
     <string name="video_detected_title">Video Detected</string>
