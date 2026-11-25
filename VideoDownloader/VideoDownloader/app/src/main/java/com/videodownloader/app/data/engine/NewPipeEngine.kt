@@ -105,9 +105,6 @@ class NewPipeEngine(private val appContext: Context) {
                 return@withContext RouteResult.EmptyFormatList
             }
 
-            // Synthesize video+audio pairings across all distinct resolutions (§4.3 "virtual mix" rule)
-            val allMix = synthesizeMixStreams(videoOnly, audioOnly, mix)
-
             // Get thumbnail URL
             val thumbnailUrl = streamInfo.thumbnails?.firstOrNull()?.url
 
@@ -124,9 +121,8 @@ class NewPipeEngine(private val appContext: Context) {
             }.orEmpty()
 
             val sortedAudioOnly = audioOnly.sortedWith(
-                compareByDescending<StreamFormat> {
-                    Regex("(\\d+)").find(it.qualityLabel)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                }.thenByDescending { it.estimatedSizeBytes ?: 0L }
+                compareByDescending<StreamFormat> { getAudioBitrateKbps(it) }
+                    .thenByDescending { it.estimatedSizeBytes ?: 0L }
             )
 
             RouteResult.Fetched(
@@ -134,16 +130,18 @@ class NewPipeEngine(private val appContext: Context) {
                     sourceUrl = url,
                     pageTitle = streamInfo.name,
                     thumbnailUrl = thumbnailUrl,
-                    mixStreams = allMix,
+                    mixStreams = mix.sortedByDescending { it.effectiveResolutionPx },
                     videoOnlyStreams = videoOnly.sortedByDescending { it.effectiveResolutionPx },
                     audioOnlyStreams = sortedAudioOnly,
                     subtitles = subtitles,
                     headers = headers,
+                    durationMs = if (durationSec > 0) durationSec * 1000L else null,
+                    rawStreamCount = mix.size + videoOnly.size + audioOnly.size + subtitles.size,
                 )
             )
         } catch (e: Exception) {
             Log.e(TAG, "Extraction failed: ${e.message}", e)
-            RouteResult.ExtractorError(e.message ?: e.toString())
+            DownloadRouter.classifyErrorMessage(e.message ?: e.toString())
         }
     }
 
@@ -471,6 +469,7 @@ class NewPipeEngine(private val appContext: Context) {
             container = container,
             estimatedSizeBytes = size,
             effectiveResolutionPx = height,
+            bitrateBps = bitrate.toLong(),
             directUrl = url,
             isAdaptiveManifest = false,
         )
@@ -506,13 +505,23 @@ class NewPipeEngine(private val appContext: Context) {
             else -> "unknown"
         }
 
+        val locale = aus.audioLocale
+        val langTag = locale?.toLanguageTag()?.takeIf { it != "und" }
+        val langLabel = locale?.displayLanguage?.takeIf { it.isNotBlank() }
+        val trackTypeName = runCatching { aus.audioTrackType?.name }.getOrNull()
+        val isDefault = trackTypeName == null || trackTypeName == "ORIGINAL"
+
         return StreamFormat(
             id = "np_audio_${rawBitrate}kbps_${container}_${aus.formatId}",
             kind = StreamKind.AUDIO_ONLY,
-            qualityLabel = "${rawBitrate}kbps",
+            qualityLabel = "$rawBitrate kbps",
             codec = codecName,
             container = container,
             estimatedSizeBytes = size,
+            languageTag = langTag,
+            languageLabel = langLabel,
+            isDefaultLanguage = isDefault,
+            bitrateBps = bitrateBps.toLong(),
             directUrl = url,
             isAdaptiveManifest = false,
         )

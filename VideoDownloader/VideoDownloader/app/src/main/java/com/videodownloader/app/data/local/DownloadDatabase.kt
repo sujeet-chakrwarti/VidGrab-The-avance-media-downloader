@@ -8,9 +8,8 @@ import com.videodownloader.app.data.model.DownloadStatus
 import kotlinx.coroutines.flow.Flow
 
 /**
- * Persisted so the Download Manager can show items as Paused/resumable after the OS
- * kills the app mid-download (§7 "App killed mid-download by the OS").
- * StreamSelection/headers are flattened to JSON strings via Converters for simplicity.
+ * Persisted download queue & history item (§2.4, §4.6, §7).
+ * Stores destination `content://` URI in [outputUri] — never raw paths.
  */
 @Entity(tableName = "download_items")
 data class DownloadItemEntity(
@@ -25,8 +24,11 @@ data class DownloadItemEntity(
     val speedBytesPerSec: Long,
     val etaSeconds: Long?,
     val finalSizeBytes: Long?,
-    val outputFilePath: String?,
+    val outputUri: String?,
+    val displayName: String?,
+    val mimeType: String?,
     val outputContainer: String,
+    val durationMs: Long?,
     val retryCount: Int,
     val errorMessage: String?,
     val createdAtMillis: Long,
@@ -35,8 +37,10 @@ data class DownloadItemEntity(
 class Converters {
     @TypeConverter
     fun statusToString(status: DownloadStatus): String = status.name
+
     @TypeConverter
-    fun stringToStatus(value: String): DownloadStatus = DownloadStatus.valueOf(value)
+    fun stringToStatus(value: String): DownloadStatus =
+        runCatching { DownloadStatus.valueOf(value) }.getOrDefault(DownloadStatus.PAUSED)
 }
 
 @Dao
@@ -44,13 +48,19 @@ interface DownloadDao {
     @Query("SELECT * FROM download_items ORDER BY createdAtMillis DESC")
     fun observeAll(): Flow<List<DownloadItemEntity>>
 
+    @Query("SELECT * FROM download_items WHERE id = :id LIMIT 1")
+    suspend fun findById(id: String): DownloadItemEntity?
+
+    @Query("SELECT id FROM download_items")
+    suspend fun getAllIds(): List<String>
+
     @Query("SELECT * FROM download_items WHERE status = :status ORDER BY createdAtMillis DESC")
     fun observeByStatus(status: DownloadStatus): Flow<List<DownloadItemEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(item: DownloadItemEntity)
 
-    @Query("UPDATE download_items SET progressPercent = :progress, speedBytesPerSec = :speed, etaSeconds = :eta WHERE id = :id AND status = 'ACTIVE'")
+    @Query("UPDATE download_items SET progressPercent = :progress, speedBytesPerSec = :speed, etaSeconds = :eta WHERE id = :id AND (status = 'ACTIVE' OR status = 'SAVING')")
     suspend fun updateProgress(id: String, progress: Int, speed: Long, eta: Long?)
 
     @Query("DELETE FROM download_items WHERE id = :id")
@@ -59,14 +69,18 @@ interface DownloadDao {
     @Query("UPDATE download_items SET status = :status WHERE id = :id")
     suspend fun updateStatus(id: String, status: DownloadStatus)
 
-    // On app relaunch, any item still marked ACTIVE was killed mid-flight -> mark Paused (§7).
-    @Query("UPDATE download_items SET status = 'PAUSED' WHERE status = 'ACTIVE'")
+    /** On app relaunch, any item killed while SAVING becomes Paused · 100% (§2.4). */
+    @Query("UPDATE download_items SET status = 'PAUSED', progressPercent = 100, speedBytesPerSec = 0, etaSeconds = null WHERE status = 'SAVING'")
+    suspend fun markStaleSavingAsPaused()
+
+    /** On app relaunch, any item still marked ACTIVE or MERGING was killed mid-flight -> mark Paused (§7). */
+    @Query("UPDATE download_items SET status = 'PAUSED', speedBytesPerSec = 0, etaSeconds = null WHERE status IN ('ACTIVE', 'MERGING')")
     suspend fun markStaleActiveAsPaused()
 }
 
 @Database(
     entities = [DownloadItemEntity::class, CapturedVideo::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 @TypeConverters(Converters::class, CaptureKindConverter::class)

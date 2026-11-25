@@ -24,6 +24,10 @@ if (-not (Test-Path $TempDir)) {
     New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 }
 
+$AssetsDir = Join-Path $ProjectRoot "app\src\main\assets"
+$EnginesJsonPath = Join-Path $AssetsDir "engines.json"
+$nm3u8Version = "v0.6.0-beta"
+
 # --- N_m3u8DL-RE ---
 $N3u8Target = Join-Path $JniLibsDir "libnm3u8dlre.so"
 if (Test-Path $N3u8Target) {
@@ -34,15 +38,21 @@ if (Test-Path $N3u8Target) {
     $headers = @{ 'User-Agent' = 'VideoDownloader-Build-Script/1.0' }
     try {
         $releaseInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest" -Headers $headers
-        $asset = $releaseInfo.assets | Where-Object { $_.name -like "*android-bionic-arm64*" } | Select-Object -First 1
+        $asset = $releaseInfo.assets | Where-Object { $_.name -like "*bionic-arm64*" } | Select-Object -First 1
         
         if (-not $asset) {
-            Write-Warning "Could not find android-bionic-arm64 asset in latest release. Trying v0.6.0-beta..."
+            Write-Warning "Could not find bionic-arm64 asset in latest release. Checking recent releases..."
             $releaseInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases" -Headers $headers
             foreach ($release in $releaseInfo) {
-                $asset = $release.assets | Where-Object { $_.name -like "*android-bionic-arm64*" } | Select-Object -First 1
-                if ($asset) { break }
+                $asset = $release.assets | Where-Object { $_.name -like "*bionic-arm64*" } | Select-Object -First 1
+                if ($asset) {
+                    $releaseInfo = $release
+                    break
+                }
             }
+        }
+        if ($releaseInfo.tag_name) {
+            $nm3u8Version = $releaseInfo.tag_name
         }
         
         if ($asset) {
@@ -115,6 +125,17 @@ if (Test-Path $FfmpegTarget) {
     Write-Host "  FFmpeg:      MISSING"
 }
 Write-Host ""
+if (-not (Test-Path $AssetsDir)) {
+    New-Item -ItemType Directory -Path $AssetsDir -Force | Out-Null
+}
+$enginesObj = @{
+    newpipe = "v0.27.0"
+    nm3u8dlre = $nm3u8Version
+    ffmpeg = "9.0"
+    ytdlp_library = "0.18.1"
+}
+$enginesObj | ConvertTo-Json | Set-Content -Path $EnginesJsonPath -Encoding UTF8
+Write-Host "Wrote bundled versions to $EnginesJsonPath"
 
 # Cleanup temp dir
 if (Test-Path $TempDir) {

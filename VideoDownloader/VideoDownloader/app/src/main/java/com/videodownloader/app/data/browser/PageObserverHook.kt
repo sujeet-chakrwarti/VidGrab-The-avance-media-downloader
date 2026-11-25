@@ -2,8 +2,8 @@ package com.videodownloader.app.data.browser
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import android.webkit.WebView
-import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -19,6 +19,7 @@ class PageObserverHook(
 ) {
     private var scriptContent: String? = null
     private val messageCounter = AtomicInteger(0)
+    @Volatile
     private var lastCounterReset = System.currentTimeMillis()
 
     init {
@@ -31,24 +32,30 @@ class PageObserverHook(
         val script = scriptContent ?: return
         val originRules = setOf("*")
 
-        // Document-start script injection (§3.1, §3.9)
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            try {
-                WebViewCompat.addDocumentStartJavaScript(webView, script, originRules)
-            } catch (_: Exception) {}
+        val docStartSupported = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        val msgSupported = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+
+        if (!docStartSupported || !msgSupported) {
+            Log.i("VidGrabCounter", "hook.unsupported")
+            return
         }
 
-        // WebMessageListener (§3.1, §3.9)
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            try {
-                WebViewCompat.addWebMessageListener(
-                    webView,
-                    "VidGrabDetector",
-                    originRules
-                ) { _, message, sourceOrigin, isMainFrame, _ ->
-                    handleMessage(message, getTopFrameUrl())
-                }
-            } catch (_: Exception) {}
+        runCatching {
+            WebViewCompat.addDocumentStartJavaScript(webView, script, originRules)
+        }.onFailure {
+            Log.i("VidGrabCounter", "hook.unsupported")
+        }
+
+        runCatching {
+            WebViewCompat.addWebMessageListener(
+                webView,
+                "VidGrabDetector",
+                originRules
+            ) { _, message, _, _, _ ->
+                handleMessage(message, getTopFrameUrl())
+            }
+        }.onFailure {
+            Log.i("VidGrabCounter", "hook.unsupported")
         }
     }
 
@@ -81,8 +88,9 @@ class PageObserverHook(
                     val src = json.optString("src")
                     val durationMs = json.optLong("durationMs", 0L)
                     val poster = json.optString("posterUrl")
+                    val mediaTitle = json.optString("mediaTitle")
                     val isAudio = json.optBoolean("isAudio", false)
-                    detector.onMediaPlaying(src, durationMs, poster, isAudio, topFrameUrl)
+                    detector.onMediaPlaying(src, durationMs, poster, mediaTitle, isAudio, topFrameUrl)
                 }
                 "DRM_REQUESTED" -> {
                     detector.onDrmRequested(topFrameUrl)

@@ -1,9 +1,12 @@
 package com.videodownloader.app.data.browser
 
 import android.graphics.Bitmap
+import android.net.Uri
 import android.net.http.SslError
+import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -23,7 +26,7 @@ class BrowserWebViewClient(
     private val onLoadingStateChanged: (Boolean) -> Unit,
     private val onSslErrorEncountered: () -> Unit,
     private val onBlockedSchemeEncountered: () -> Unit,
-    private val onPageErrorEncountered: (String) -> Unit
+    private val onPageErrorEncountered: (errorCode: Int, description: String) -> Unit
 ) : WebViewClient() {
 
     @Volatile
@@ -35,26 +38,14 @@ class BrowserWebViewClient(
     ): WebResourceResponse? {
         val requestUrl = request.url?.toString() ?: return null
         val method = request.method ?: "GET"
-
-        // Augment headers per §3.5
-        val headers = mutableMapOf<String, String>()
-        request.requestHeaders?.forEach { (k, v) -> headers[k] = v }
-
-        try {
-            val cookie = CookieManager.getInstance().getCookie(requestUrl)
-            if (!cookie.isNullOrEmpty()) {
-                headers["Cookie"] = cookie
-            }
-        } catch (_: Exception) {}
-
-        val ua = if (headers.containsKey("User-Agent")) headers["User-Agent"] else userAgentProvider()
-        if (!ua.isNullOrEmpty()) {
-            headers["User-Agent"] = ua
-        }
         val topUrl = currentUrl
-        if (!headers.containsKey("Referer") && topUrl.isNotEmpty()) {
-            headers["Referer"] = topUrl
-        }
+
+        val headers = augmentHeaders(
+            request = request,
+            requestUrl = requestUrl,
+            topUrl = topUrl,
+            userAgent = userAgentProvider(),
+        )
 
         // Rule B1: classify and return null immediately. No blocking, no I/O on this thread.
         detector.classifyRequest(
@@ -68,11 +59,11 @@ class BrowserWebViewClient(
     }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-        val url = request.url?.toString() ?: return true
         val scheme = request.url?.scheme?.lowercase() ?: return true
 
         // Rule B9: Block intent:, market:, tel:, mailto:, file:, content:
         if (scheme != "http" && scheme != "https") {
+            Log.i("VidGrabCounter", "nav.blocked.scheme")
             onBlockedSchemeEncountered()
             return true
         }
@@ -112,18 +103,64 @@ class BrowserWebViewClient(
         error: SslError
     ) {
         // Rule B9: Never call SslErrorHandler.proceed()
+        Log.i("VidGrabCounter", "nav.blocked.ssl")
         handler.cancel()
         onSslErrorEncountered()
     }
 
-    @Deprecated("Deprecated in Java")
     override fun onReceivedError(
         view: WebView,
-        errorCode: Int,
-        description: String?,
-        failingUrl: String?
+        request: WebResourceRequest,
+        error: WebResourceError
     ) {
-        super.onReceivedError(view, errorCode, description, failingUrl)
-        onPageErrorEncountered(description ?: "Failed to load page")
+        super.onReceivedError(view, request, error)
+        if (request.isForMainFrame) {
+            onPageErrorEncountered(
+                error.errorCode,
+                error.description?.toString() ?: "Failed to load page"
+            )
+        }
+    }
+
+    companion object {
+        /** §3.5: Augments WebResourceRequest headers with Cookie, User-Agent, Referer, and cross-origin Origin. */
+        fun augmentHeaders(
+            request: WebResourceRequest,
+            requestUrl: String,
+            topUrl: String,
+            userAgent: String,
+        ): Map<String, String> {
+            val headers = mutableMapOf<String, String>()
+            request.requestHeaders?.forEach { (k, v) -> headers[k] = v }
+
+            runCatching {
+                val cookie = CookieManager.getInstance().getCookie(requestUrl)
+                if (!cookie.isNullOrEmpty()) {
+                    headers["Cookie"] = cookie
+                }
+            }
+
+            if (!headers.containsKey("User-Agent") && userAgent.isNotEmpty()) {
+                headers["User-Agent"] = userAgent
+            }
+
+            if (topUrl.isNotEmpty()) {
+                if (!headers.containsKey("Referer")) {
+                    headers["Referer"] = topUrl
+                }
+                if (!headers.containsKey("Origin")) {
+                    runCatching {
+                        val reqUri = Uri.parse(requestUrl)
+                        val topUri = Uri.parse(topUrl)
+                        val reqOrigin = "${reqUri.scheme}://${reqUri.authority}"
+                        val topOrigin = "${topUri.scheme}://${topUri.authority}"
+                        if (!topUri.authority.isNullOrBlank() && reqOrigin != topOrigin) {
+                            headers["Origin"] = topOrigin
+                        }
+                    }
+                }
+            }
+            return headers
+        }
     }
 }

@@ -6,7 +6,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-// App font: Plus Jakarta Sans / system sans-serif fallback
 val AppFontFamily = FontFamily.SansSerif
 
 val AppTypography = Typography(
@@ -60,3 +59,5 @@ val AppTypography = Typography(
     ),
 )
 
+/** Tabular numerals style extension for sizes, speeds, percentages, ETA, counts, versions (Design §1). */
+fun TextStyle.tabular(): TextStyle = copy(fontFeatureSettings = "tnum")

@@ -1,16 +1,20 @@
 package com.videodownloader.app.ui.home
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.videodownloader.app.data.engine.DownloadRouter
 import com.videodownloader.app.data.engine.RouteResult
-import com.videodownloader.app.data.model.RequestHeaders
 import com.videodownloader.app.data.model.CustomHeader
+import com.videodownloader.app.data.model.FetchHandoff
+import com.videodownloader.app.data.model.RequestHeaders
+import com.videodownloader.app.data.repository.SettingsRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import android.net.Uri
+import java.util.UUID
 
 data class CustomHeaderRow(val key: String = "", val value: String = "")
 
@@ -21,21 +25,27 @@ data class HomeUiState(
     val referer: String = "",
     val userAgent: String = "",
     val cookie: String = "",
-    val customHeaders: List<CustomHeaderRow> = emptyList(),
+    val customHeaders: List<CustomHeaderRow> = listOf(CustomHeaderRow()),
     val isFetching: Boolean = false,
-    val errorMessage: String? = null,
-    val unrecognizedLink: Boolean = false,
+    val retryStatus: Pair<Int, Int>? = null,
+    val invalidUrlError: Boolean = false,
+    val shakeCounter: Int = 0,
+    val routeError: RouteResult? = null,
 )
 
 class HomeViewModel(
     private val router: DownloadRouter,
-    private val fetchResultCache: MutableMap<String, com.videodownloader.app.data.model.FetchResult>,
+    private val settingsRepository: SettingsRepository,
+    private val fetchResultCache: MutableMap<String, FetchHandoff>,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(HomeUiState())
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
 
-    fun onUrlChanged(value: String) = _uiState.update { it.copy(url = value, errorMessage = null, unrecognizedLink = false) }
+    fun onUrlChanged(value: String) = _uiState.update {
+        it.copy(url = value, invalidUrlError = false, routeError = null)
+    }
+
     fun onToggleAdvanced() = _uiState.update { it.copy(advancedExpanded = !it.advancedExpanded) }
     fun onOriginChanged(v: String) = _uiState.update { it.copy(origin = v) }
     fun onRefererChanged(v: String) = _uiState.update { it.copy(referer = v) }
@@ -44,22 +54,64 @@ class HomeViewModel(
 
     fun onAddHeaderRow() = _uiState.update { it.copy(customHeaders = it.customHeaders + CustomHeaderRow()) }
     fun onRemoveHeaderRow(index: Int) = _uiState.update {
-        it.copy(customHeaders = it.customHeaders.toMutableList().apply { removeAt(index) })
+        val next = it.customHeaders.toMutableList().apply { removeAt(index) }
+        it.copy(customHeaders = next.ifEmpty { listOf(CustomHeaderRow()) })
     }
     fun onHeaderRowChanged(index: Int, key: String, value: String) = _uiState.update {
         it.copy(customHeaders = it.customHeaders.toMutableList().apply { set(index, CustomHeaderRow(key, value)) })
+    }
+
+    fun normalizeUrlForBrowserOrFetch(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        return if (!trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            "https://$trimmed"
+        } else {
+            trimmed
+        }
+    }
+
+    fun isValidUrlInput(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.contains(" ")) return false
+        return trimmed.contains(".") && !trimmed.endsWith(".")
     }
 
     fun onFetch(forceDirect: Boolean = false, onSuccess: (String) -> Unit) {
         val state = _uiState.value
         if (state.url.isBlank() || state.isFetching) return
 
-        val cleanedUrl = cleanVideoUrl(state.url.trim())
+        // Design §3: Invalid URL (contains spaces inside, or no dot) -> Error outline, "Enter a valid link", shake 8dp twice
+        if (!isValidUrlInput(state.url)) {
+            _uiState.update {
+                it.copy(
+                    invalidUrlError = true,
+                    shakeCounter = it.shakeCounter + 1,
+                    routeError = null,
+                )
+            }
+            return
+        }
 
-        _uiState.update { it.copy(isFetching = true, errorMessage = null, unrecognizedLink = false) }
+        val normalized = normalizeUrlForBrowserOrFetch(state.url)
+        val cleanedUrl = cleanVideoUrl(normalized)
+
+        _uiState.update {
+            it.copy(
+                isFetching = true,
+                retryStatus = null,
+                invalidUrlError = false,
+                routeError = null,
+            )
+        }
+
         viewModelScope.launch {
             var successFetchId: String? = null
             try {
+                val multiAudio = runCatching { settingsRepository.settingsFlow.first().multiAudioTrackEnabled }.getOrDefault(false)
                 val headers = RequestHeaders(
                     origin = state.origin.ifBlank { null },
                     referer = state.referer.ifBlank { null },
@@ -67,77 +119,63 @@ class HomeViewModel(
                     cookie = state.cookie.ifBlank { null },
                     custom = state.customHeaders.filter { it.key.isNotBlank() }.map { CustomHeader(it.key, it.value) },
                 )
-                when (val result = if (forceDirect) {
-                    router.fetch(cleanedUrl, headers, forceDirect = true)
-                } else {
-                    router.fetch(cleanedUrl, headers)
-                }) {
+                when (val result = router.fetch(
+                    url = cleanedUrl,
+                    headers = headers,
+                    forceDirect = forceDirect,
+                    maxRetries = 2,
+                    multiAudioEnabled = multiAudio,
+                    onRetry = { attempt, max ->
+                        _uiState.update { it.copy(retryStatus = attempt to max) }
+                    }
+                )) {
                     is RouteResult.Fetched -> {
-                        val id = System.currentTimeMillis().toString()
-                        fetchResultCache[id] = result.result
-                        _uiState.update { it.copy(isFetching = false) }
+                        val id = UUID.randomUUID().toString()
+                        fetchResultCache[id] = FetchHandoff(result = result.result)
+                        _uiState.update { it.copy(isFetching = false, retryStatus = null) }
                         successFetchId = id
                     }
-                    RouteResult.UnrecognizedLink -> _uiState.update {
-                        it.copy(isFetching = false, unrecognizedLink = true)
-                    }
-                    RouteResult.EmptyFormatList -> _uiState.update {
-                        it.copy(isFetching = false, errorMessage = "No downloadable streams found")
-                    }
-                    is RouteResult.ExtractorError -> _uiState.update {
-                        it.copy(isFetching = false, errorMessage = result.rawMessage) // §7: shown verbatim
+                    else -> {
+                        _uiState.update {
+                            it.copy(isFetching = false, retryStatus = null, routeError = result)
+                        }
                     }
                 }
             } catch (e: Exception) {
                 _uiState.update {
-                    it.copy(isFetching = false, errorMessage = e.message ?: "An unexpected error occurred")
+                    it.copy(
+                        isFetching = false,
+                        retryStatus = null,
+                        routeError = RouteResult.ExtractorError(e.message ?: "An unexpected error occurred")
+                    )
                 }
             }
 
-            // Execute navigation callback outside the extraction error catch block
             successFetchId?.let { id ->
-                try {
-                    onSuccess(id)
-                } catch (navEx: Exception) {
-                    android.util.Log.w("HomeViewModel", "Navigation error: ${navEx.message}")
-                }
+                runCatching { onSuccess(id) }
             }
         }
     }
 
-    /**
-     * Cleans video URLs by stripping playlist/queue/tracking parameters that
-     * confuse extractors. For YouTube, keeps only the `v` param (the video ID).
-     * For other sites, returns the URL unchanged.
-     */
     private fun cleanVideoUrl(url: String): String {
         try {
             val uri = Uri.parse(url)
             val host = uri.host?.lowercase() ?: return url
-
-            // YouTube: strip list, index, start_radio, etc. — keep only v= param
             if (host.contains("youtube.com") || host.contains("youtu.be")) {
-                // youtu.be/VIDEO_ID format — strip query entirely
                 if (host.contains("youtu.be")) {
                     val path = uri.path ?: return url
                     return "https://youtu.be$path"
                 }
-
-                // youtube.com/watch?v=VIDEO_ID — keep only v param
                 val videoId = uri.getQueryParameter("v")
                 if (videoId != null) {
                     return "https://www.youtube.com/watch?v=$videoId"
                 }
-
-                // youtube.com/shorts/VIDEO_ID or /embed/VIDEO_ID — no query cleanup needed
                 val path = uri.path ?: return url
                 if (path.startsWith("/shorts/") || path.startsWith("/embed/")) {
                     return "https://www.youtube.com$path"
                 }
             }
-        } catch (_: Exception) {
-            // If URL parsing fails, return as-is and let the extractor handle it
-        }
+        } catch (_: Exception) {}
         return url
     }
 }

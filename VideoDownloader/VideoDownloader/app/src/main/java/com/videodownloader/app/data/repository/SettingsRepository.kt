@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.map
 
 private val Context.dataStore by preferencesDataStore(name = "settings")
 
-/** Backs the entire §4.7 Settings screen. */
+/** Backs the entire §4.7 Settings screen and persistent UI prefs. */
 class SettingsRepository(private val context: Context) {
 
     private object Keys {
@@ -22,7 +22,8 @@ class SettingsRepository(private val context: Context) {
         val THREAD_COUNT = intPreferencesKey("thread_count")
         val STORAGE_URI = stringPreferencesKey("storage_location_uri")
         val SEARCH_ENGINE = stringPreferencesKey("search_engine")
-        val OLD_CERT_DISMISSED = booleanPreferencesKey("old_cert_dismissed")
+        val LAST_QUICK_TAB = stringPreferencesKey("last_quick_tab")
+        val NOTIFICATION_PROMPTED = booleanPreferencesKey("notification_prompted")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -32,13 +33,19 @@ class SettingsRepository(private val context: Context) {
         } else {
             SearchEngine.GOOGLE
         }
+        val versionName = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
+        }.getOrDefault("1.0.0")
+
         AppSettings(
             darkThemeEnabled = prefs[Keys.DARK_THEME] ?: false,
             multiAudioTrackEnabled = prefs[Keys.MULTI_AUDIO] ?: false,
             threadCount = prefs[Keys.THREAD_COUNT] ?: DEFAULT_THREAD_COUNT,
             storageLocationUri = prefs[Keys.STORAGE_URI],
+            appVersionName = versionName,
             searchEngine = engine,
-            oldCertDismissed = prefs[Keys.OLD_CERT_DISMISSED] ?: false,
+            lastQuickTab = prefs[Keys.LAST_QUICK_TAB] ?: "VIDEO",
+            notificationPrompted = prefs[Keys.NOTIFICATION_PROMPTED] ?: false,
         )
     }
 
@@ -54,16 +61,22 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.THREAD_COUNT] = count.coerceIn(1, 32) }
     }
 
-    suspend fun setStorageLocationUri(uri: String) {
-        context.dataStore.edit { it[Keys.STORAGE_URI] = uri }
+    suspend fun setStorageLocationUri(uri: String?) {
+        context.dataStore.edit {
+            if (uri.isNullOrBlank()) it.remove(Keys.STORAGE_URI) else it[Keys.STORAGE_URI] = uri
+        }
     }
 
     suspend fun setSearchEngine(engine: SearchEngine) {
         context.dataStore.edit { it[Keys.SEARCH_ENGINE] = engine.name }
     }
 
-    suspend fun setOldCertDismissed(dismissed: Boolean) {
-        context.dataStore.edit { it[Keys.OLD_CERT_DISMISSED] = dismissed }
+    suspend fun setLastQuickTab(tab: String) {
+        context.dataStore.edit { it[Keys.LAST_QUICK_TAB] = tab }
+    }
+
+    suspend fun setNotificationPrompted(prompted: Boolean) {
+        context.dataStore.edit { it[Keys.NOTIFICATION_PROMPTED] = prompted }
     }
 
     /** Clears browser cookies, web storage, and cache (§4.7 Clear browsing data). */

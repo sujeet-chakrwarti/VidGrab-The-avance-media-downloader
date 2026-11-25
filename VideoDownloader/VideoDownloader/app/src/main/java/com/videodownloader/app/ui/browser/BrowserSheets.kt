@@ -5,9 +5,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material3.*
@@ -15,15 +17,23 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.videodownloader.app.data.browser.CapturedVideo
+import com.videodownloader.app.data.browser.ResolveState
+import com.videodownloader.app.ui.components.PillChip
+import com.videodownloader.app.ui.theme.LocalActionGradient
+import com.videodownloader.app.ui.theme.ThumbnailGradient
+import com.videodownloader.app.ui.theme.WarningChipFill
+import com.videodownloader.app.ui.theme.WarningChipText
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -31,26 +41,29 @@ fun NothingFoundSheet(
     onDismiss: () -> Unit,
     onFetchThisPage: () -> Unit
 ) {
+    val actionGradient = LocalActionGradient.current
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = Color.Black.copy(alpha = 0.4f),
         dragHandle = {
             Box(
                 modifier = Modifier
                     .padding(vertical = 12.dp)
                     .size(width = 36.dp, height = 4.dp)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
+                    .background(MaterialTheme.colorScheme.outline)
             )
         }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 16.dp),
+                .padding(horizontal = 24.dp, vertical = 16.dp)
+                .navigationBarsPadding(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // 48dp Primary container circle with search_off
             Box(
                 modifier = Modifier
                     .size(48.dp)
@@ -80,13 +93,11 @@ fun NothingFoundSheet(
                 text = "Play the video on this page. Videos VidGrab catches show up here.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                textAlign = TextAlign.Center
             )
 
             Spacer(modifier = Modifier.height(24.dp))
 
-            // Fetch this page button (Action gradient, 52dp)
-            val actionGradient = Brush.horizontalGradient(listOf(Color(0xFF6A4DFF), Color(0xFF2B6FE0)))
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -101,7 +112,7 @@ fun NothingFoundSheet(
             ) {
                 Text(
                     text = "Fetch this page",
-                    color = Color.White,
+                    color = MaterialTheme.colorScheme.onPrimary,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 15.sp
                 )
@@ -109,7 +120,6 @@ fun NothingFoundSheet(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Close button (48dp)
             TextButton(
                 onClick = onDismiss,
                 modifier = Modifier
@@ -122,28 +132,37 @@ fun NothingFoundSheet(
                 )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(8.dp))
         }
     }
 }
 
+/**
+ * Design Spec §4 & Engine Spec §4.9: "Videos found" sheet listing ONE row per video
+ * in the current browser session (newest first, max 30, 80 dp rows).
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FoundOnPageSheet(
-    captures: List<CapturedVideo>,
+fun VideosFoundSheet(
+    entries: List<CapturedVideo>,
     onDismiss: () -> Unit,
-    onSelectCapture: (CapturedVideo) -> Unit
+    onSelectVideo: (CapturedVideo) -> Unit
 ) {
+    val listState = rememberLazyListState()
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = Color.Black.copy(alpha = 0.4f),
         dragHandle = {
             Box(
                 modifier = Modifier
                     .padding(vertical = 12.dp)
                     .size(width = 36.dp, height = 4.dp)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
+                    .background(MaterialTheme.colorScheme.outline)
             )
         }
     ) {
@@ -151,9 +170,9 @@ fun FoundOnPageSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
-                .fillMaxHeight(0.75f)
+                .heightIn(max = 520.dp)
+                .navigationBarsPadding()
         ) {
-            // Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -162,37 +181,29 @@ fun FoundOnPageSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Found on this page",
+                    text = "Videos found",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
-                val countText = if (captures.size == 1) "1 video" else "${captures.size} videos"
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant
-                ) {
-                    Text(
-                        text = countText,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                val countText = if (entries.size == 1) "1 video" else "${entries.size} videos"
+                PillChip(
+                    text = countText,
+                    backgroundColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.primary,
+                )
             }
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // List of captures
             LazyColumn(
+                state = listState,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f, fill = false)
             ) {
-                items(captures, key = { it.id }) { item ->
-                    CaptureRow(
-                        capture = item,
-                        onClick = {
-                            onSelectCapture(item)
-                        }
+                items(entries, key = { it.id }) { item ->
+                    VideoFoundRow(
+                        entry = item,
+                        onClick = { onSelectVideo(item) }
                     )
                 }
             }
@@ -203,39 +214,43 @@ fun FoundOnPageSheet(
 }
 
 @Composable
-fun CaptureRow(
-    capture: CapturedVideo,
+fun VideoFoundRow(
+    entry: CapturedVideo,
     onClick: () -> Unit
 ) {
+    val title = entry.displayTitle
+    val summary = entry.streamSummary()
+    val a11ySummary = "$title, ${entry.host}, $summary"
+
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(72.dp)
+            .defaultMinSize(minHeight = 80.dp)
             .clip(RoundedCornerShape(16.dp))
+            .semantics(mergeDescendants = true) {
+                contentDescription = a11ySummary
+            }
             .clickable(onClick = onClick),
-        color = MaterialTheme.colorScheme.surfaceVariant
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(16.dp)
     ) {
         Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(8.dp),
+                .fillMaxWidth()
+                .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Thumbnail (72 x 46 dp)
+            // Thumbnail 72 x 46 dp, 12 dp radius
             Box(
                 modifier = Modifier
                     .size(width = 72.dp, height = 46.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(
-                        Brush.linearGradient(
-                            listOf(Color(0xFF6A4DFF), Color(0xFF2B6FE0))
-                        )
-                    ),
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ThumbnailGradient),
                 contentAlignment = Alignment.Center
             ) {
-                if (!capture.posterUrl.isNullOrEmpty()) {
+                if (!entry.posterUrl.isNullOrEmpty()) {
                     AsyncImage(
-                        model = capture.posterUrl,
+                        model = entry.posterUrl,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -245,26 +260,27 @@ fun CaptureRow(
                         imageVector = Icons.Filled.PlayArrow,
                         contentDescription = null,
                         tint = Color.White,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(22.dp)
                     )
                 }
 
-                // Duration badge if known
-                capture.durationMs?.let { ms ->
-                    val sec = (ms / 1000) % 60
-                    val min = (ms / 1000) / 60
+                entry.durationMs?.takeIf { it > 0 }?.let { ms ->
+                    val totalSec = ms / 1000
+                    val min = totalSec / 60
+                    val sec = totalSec % 60
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(2.dp)
+                            .padding(3.dp)
                             .clip(RoundedCornerShape(4.dp))
-                            .background(Color.Black.copy(alpha = 0.7f))
+                            .background(Color.Black.copy(alpha = 0.72f))
                             .padding(horizontal = 4.dp, vertical = 1.dp)
                     ) {
                         Text(
-                            text = String.format("%d:%02d", min, sec),
+                            text = String.format(java.util.Locale.US, "%d:%02d", min, sec),
                             color = Color.White,
-                            fontSize = 9.sp
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
                         )
                     }
                 }
@@ -272,48 +288,74 @@ fun CaptureRow(
 
             Spacer(modifier = Modifier.width(12.dp))
 
-            // Details
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.Center
             ) {
                 Text(
-                    text = capture.pageTitle ?: "Video from ${capture.host}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
 
-                Spacer(modifier = Modifier.height(2.dp))
+                Spacer(modifier = Modifier.height(3.dp))
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    // Kind chip
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.surface
-                    ) {
-                        Text(
-                            text = capture.kind.name,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontSize = 10.sp,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (entry.resolveState == ResolveState.PENDING) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
                             color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Reading streams...",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else if (entry.resolveState == ResolveState.FAILED) {
+                        Text(
+                            text = "Tap to load streams",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        Text(
+                            text = "${entry.host} · $summary",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                     }
 
-                    Spacer(modifier = Modifier.width(6.dp))
-
-                    Text(
-                        text = capture.host,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (entry.drm) {
+                        PillChip(
+                            text = "Protected",
+                            backgroundColor = WarningChipFill,
+                            contentColor = WarningChipText,
+                        )
+                    }
                 }
             }
+
+            Spacer(modifier = Modifier.width(8.dp))
+
+            Icon(
+                imageVector = Icons.Filled.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp)
+            )
         }
     }
 }

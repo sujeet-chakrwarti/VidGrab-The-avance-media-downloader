@@ -1,21 +1,19 @@
 package com.videodownloader.app.ui.browser
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -28,70 +26,196 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.input.key.*
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.videodownloader.app.data.browser.CaptureKind
 import com.videodownloader.app.data.browser.CapturedVideo
+import com.videodownloader.app.data.browser.MediaDetector
+import com.videodownloader.app.data.engine.RouteResult
+import com.videodownloader.app.data.model.*
+import com.videodownloader.app.ui.components.rememberDownloadStarter
+import com.videodownloader.app.ui.quickpopup.QuickDownloadSheet
+import com.videodownloader.app.ui.quickpopup.QuickTab
+import com.videodownloader.app.ui.quickpopup.SheetOrigin
+import com.videodownloader.app.ui.theme.LocalActionGradient
+import com.videodownloader.app.ui.theme.LocalChipPalette
+import com.videodownloader.app.util.currentApp
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import java.util.UUID
 
 @Composable
 fun BrowserScreen(
     initialUrl: String? = null,
     onClose: () -> Unit,
     onNavigateToDownloads: () -> Unit,
-    onNavigateToFetchResults: (String) -> Unit,
-    onQuickDownloadForCapture: (CapturedVideo) -> Unit,
+    onNavigateToUpdates: () -> Unit = {},
+    onNavigateToFetchResults: (FetchHandoff) -> Unit,
     viewModel: BrowserViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    val app = currentApp()
+    val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsState()
+    val quickSheet by viewModel.quickSheet.collectAsState()
+    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = AppSettings())
     val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
+    val json = remember { Json { ignoreUnknownKeys = true } }
 
-    var isAddressEditing by remember { mutableStateOf(false) }
-    var addressInput by remember { mutableStateOf("") }
+    val isAddressEditing = uiState.isAddressEditing
+    var addressFieldValue by remember { mutableStateOf(TextFieldValue(uiState.url)) }
     val focusRequester = remember { FocusRequester() }
 
     var showNothingFoundSheet by remember { mutableStateOf(false) }
-    var showFoundSheet by remember { mutableStateOf(false) }
+    var showVideosFoundSheet by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // Initial URL loading
-    LaunchedEffect(initialUrl) {
-        if (!initialUrl.isNullOrBlank()) {
-            viewModel.loadInput(initialUrl)
+    val startDownload = rememberDownloadStarter(
+        snackbarHostState = snackbarHostState,
+        onEnqueued = {
+            coroutineScope.launch {
+                val res = snackbarHostState.showSnackbar(
+                    message = "Added to downloads",
+                    actionLabel = "View",
+                    duration = SnackbarDuration.Long,
+                )
+                if (res == SnackbarResult.ActionPerformed) {
+                    onNavigateToDownloads()
+                }
+            }
+        }
+    )
+
+    // Lifecycle pause/resume for WebView (§3.6)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> viewModel.session.onPause()
+                Lifecycle.Event.ON_RESUME -> viewModel.session.onResume()
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Fullscreen system bar hiding & landscape support (Rule B13)
+    DisposableEffect(uiState.isFullscreen) {
+        val activity = context as? Activity
+        if (activity != null) {
+            val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+            if (uiState.isFullscreen) {
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
+        onDispose {
+            if (uiState.isFullscreen && activity != null) {
+                val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                controller.show(WindowInsetsCompat.Type.systemBars())
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
         }
     }
 
-    // Snackbar event collection
+    LaunchedEffect(initialUrl) {
+        viewModel.initWithUrlIfNeeded(initialUrl)
+    }
+
     LaunchedEffect(Unit) {
         viewModel.snackbarEvent.collect { msg ->
-            snackbarHostState.showSnackbar(msg)
+            snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Long)
         }
     }
 
-    // Keep address input in sync when not editing
-    LaunchedEffect(uiState.url) {
+    LaunchedEffect(uiState.url, isAddressEditing) {
         if (!isAddressEditing) {
-            addressInput = uiState.url
+            addressFieldValue = TextFieldValue(uiState.url)
+        } else if (uiState.url.isNotEmpty() && addressFieldValue.text == uiState.url) {
+            // Select full URL when tapped (§4)
+            addressFieldValue = TextFieldValue(uiState.url, TextRange(0, uiState.url.length))
         }
     }
 
-    // Handle system back
+    fun resolveForQuickSheet(entry: CapturedVideo?, pageUrl: String, forceCookies: Boolean = false, forceDirect: Boolean = false) {
+        viewModel.setQuickLoading(loading = true, retry = null)
+        coroutineScope.launch {
+            val headers = if (entry != null) {
+                MediaDetector.buildRouterHeaders(entry, forceBrowserCookies = forceCookies)
+            } else {
+                RequestHeaders()
+            }
+            val urlToFetch = entry?.url ?: pageUrl
+            when (val res = app.downloadRouter.fetch(
+                url = urlToFetch,
+                headers = headers,
+                forceDirect = forceDirect,
+                maxRetries = 2,
+                multiAudioEnabled = settings.multiAudioTrackEnabled,
+                onRetry = { a, m -> viewModel.setQuickRetryStatus(a to m) }
+            )) {
+                is RouteResult.Fetched -> {
+                    val resultWithHeaders = res.result.copy(headers = headers)
+                    viewModel.setQuickResult(resultWithHeaders, null)
+                    if (entry == null) {
+                        viewModel.recordManualPageFetch(pageUrl, resultWithHeaders)
+                    }
+                }
+                else -> {
+                    viewModel.setQuickResult(null, res)
+                }
+            }
+        }
+    }
+
+    fun openQuickSheetForEntry(entry: CapturedVideo, fromList: Boolean) {
+        val defaultTab = if (settings.lastQuickTab == "AUDIO") QuickTab.AUDIO.name else QuickTab.VIDEO.name
+        val cached = if (entry.isStreamsFresh()) {
+            runCatching { json.decodeFromString<FetchResult>(entry.streamsJson!!) }.getOrNull()
+        } else null
+        val headers = MediaDetector.buildRouterHeaders(entry)
+        viewModel.openQuickSheetForEntry(entry, fromList, cached, headers, defaultTab)
+        if (cached == null) {
+            resolveForQuickSheet(entry, entry.pageUrl)
+        }
+    }
+
+    fun openQuickSheetForPageFetch(pageUrl: String) {
+        val defaultTab = if (settings.lastQuickTab == "AUDIO") QuickTab.AUDIO.name else QuickTab.VIDEO.name
+        viewModel.openQuickSheetForPageFetch(pageUrl, defaultTab)
+        resolveForQuickSheet(null, pageUrl)
+    }
+
     BackHandler {
         if (isAddressEditing) {
-            isAddressEditing = false
+            viewModel.setAddressEditing(false)
             focusManager.clearFocus()
         } else if (!viewModel.goBack()) {
             onClose()
@@ -99,17 +223,25 @@ fun BrowserScreen(
     }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.padding(bottom = 16.dp)
+            )
+        },
         topBar = {
             if (!uiState.isFullscreen) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    // Top Bar (56dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .statusBarsPadding()
+                ) {
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(56.dp),
                         color = MaterialTheme.colorScheme.surface,
-                        tonalElevation = 2.dp
                     ) {
                         Row(
                             modifier = Modifier
@@ -117,7 +249,6 @@ fun BrowserScreen(
                                 .padding(horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Close button (48dp touch target)
                             IconButton(
                                 onClick = {
                                     if (!viewModel.goBack()) {
@@ -133,10 +264,10 @@ fun BrowserScreen(
                                 )
                             }
 
-                            // Address Field
                             val uri = try { Uri.parse(uiState.url) } catch (_: Exception) { null }
                             val isHttps = uri?.scheme?.equals("https", ignoreCase = true) == true
                             val hostDisplay = uri?.host ?: uiState.url
+                            val chips = LocalChipPalette.current
 
                             Box(
                                 modifier = Modifier
@@ -147,12 +278,14 @@ fun BrowserScreen(
                                     .then(
                                         if (isAddressEditing) {
                                             Modifier.border(2.dp, MaterialTheme.colorScheme.primary, CircleShape)
-                                        } else {
-                                            Modifier
-                                        }
+                                        } else Modifier
                                     )
                                     .clickable {
-                                        isAddressEditing = true
+                                        addressFieldValue = TextFieldValue(
+                                            text = uiState.url,
+                                            selection = TextRange(0, uiState.url.length)
+                                        )
+                                        viewModel.setAddressEditing(true)
                                     }
                                     .padding(horizontal = 12.dp),
                                 contentAlignment = Alignment.CenterStart
@@ -162,58 +295,47 @@ fun BrowserScreen(
                                         modifier = Modifier.fillMaxSize(),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        BasicTextField(
-                                            value = addressInput,
-                                            onValueChange = { addressInput = it },
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .focusRequester(focusRequester)
-                                                .onKeyEvent { keyEvent ->
-                                                    if (keyEvent.type == KeyEventType.KeyUp &&
-                                                        (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
-                                                    ) {
-                                                        focusManager.clearFocus()
-                                                        isAddressEditing = false
-                                                        viewModel.loadInput(addressInput)
-                                                        true
-                                                    } else {
-                                                        false
-                                                    }
-                                                },
-                                            textStyle = TextStyle(
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                fontSize = 14.sp
-                                            ),
-                                            singleLine = true,
-                                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                                            keyboardActions = KeyboardActions(onGo = {
-                                                focusManager.clearFocus()
-                                                isAddressEditing = false
-                                                viewModel.loadInput(addressInput)
-                                            })
-                                        )
-
-                                        if (addressInput.isNotEmpty()) {
-                                            IconButton(
-                                                onClick = {
-                                                    focusManager.clearFocus()
-                                                    isAddressEditing = false
-                                                    viewModel.loadInput(addressInput)
-                                                },
-                                                modifier = Modifier.size(24.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Filled.ArrowForward,
-                                                    contentDescription = "Go",
-                                                    modifier = Modifier.size(16.dp),
-                                                    tint = MaterialTheme.colorScheme.primary
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            if (addressFieldValue.text.isEmpty()) {
+                                                Text(
+                                                    text = "Search or enter link",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
                                             }
-                                            Spacer(modifier = Modifier.width(4.dp))
+                                            BasicTextField(
+                                                value = addressFieldValue,
+                                                onValueChange = { addressFieldValue = it },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .focusRequester(focusRequester)
+                                                    .onKeyEvent { keyEvent ->
+                                                        if (keyEvent.type == KeyEventType.KeyUp &&
+                                                            (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
+                                                        ) {
+                                                            focusManager.clearFocus()
+                                                            viewModel.loadInput(addressFieldValue.text)
+                                                            true
+                                                        } else false
+                                                    },
+                                                textStyle = TextStyle(
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    fontSize = 15.sp
+                                                ),
+                                                singleLine = true,
+                                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                                keyboardActions = KeyboardActions(onGo = {
+                                                    focusManager.clearFocus()
+                                                    viewModel.loadInput(addressFieldValue.text)
+                                                })
+                                            )
+                                        }
+
+                                        if (addressFieldValue.text.isNotEmpty()) {
                                             IconButton(
-                                                onClick = { addressInput = "" },
-                                                modifier = Modifier.size(24.dp)
+                                                onClick = { addressFieldValue = TextFieldValue("") },
+                                                modifier = Modifier.size(32.dp)
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Filled.Clear,
@@ -238,12 +360,12 @@ fun BrowserScreen(
                                                 imageVector = if (isHttps) Icons.Filled.Lock else Icons.Filled.LockOpen,
                                                 contentDescription = null,
                                                 modifier = Modifier.size(16.dp),
-                                                tint = if (isHttps) Color(0xFF1FB57A) else Color(0xFFF2A12E)
+                                                tint = if (isHttps) chips.successText else chips.warningText
                                             )
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Text(
                                                 text = hostDisplay.ifEmpty { "Search or enter link" },
-                                                style = MaterialTheme.typography.bodyMedium,
+                                                style = MaterialTheme.typography.bodyLarge,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 color = MaterialTheme.colorScheme.onSurface
@@ -258,7 +380,7 @@ fun BrowserScreen(
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Text(
                                                 text = "Search or enter link",
-                                                style = MaterialTheme.typography.bodyMedium,
+                                                style = MaterialTheme.typography.bodyLarge,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         }
@@ -266,24 +388,23 @@ fun BrowserScreen(
                                 }
                             }
 
-                            // Download icon with count
+                            // Download icon with session video count (§4, §4.9)
                             DownloadIconWithCount(
-                                count = uiState.captureCount,
+                                count = uiState.entryCount,
                                 onClick = {
                                     when {
-                                        uiState.captureCount <= 0 -> showNothingFoundSheet = true
-                                        uiState.captureCount == 1 -> {
-                                            uiState.activePageCaptures.firstOrNull()?.let {
-                                                onQuickDownloadForCapture(it)
+                                        uiState.entryCount <= 0 -> showNothingFoundSheet = true
+                                        uiState.entryCount == 1 -> {
+                                            uiState.sessionEntries.firstOrNull()?.let {
+                                                openQuickSheetForEntry(it, fromList = false)
                                             }
                                         }
-                                        else -> showFoundSheet = true
+                                        else -> showVideosFoundSheet = true
                                     }
                                 },
                                 modifier = Modifier.padding(horizontal = 2.dp)
                             )
 
-                            // Overflow Menu button
                             Box {
                                 IconButton(
                                     onClick = { showOverflowMenu = true },
@@ -305,7 +426,7 @@ fun BrowserScreen(
                                     onReload = { viewModel.reload() },
                                     onFetchThisPage = {
                                         if (uiState.url.isNotEmpty()) {
-                                            onNavigateToFetchResults(uiState.url)
+                                            openQuickSheetForPageFetch(uiState.url)
                                         }
                                     },
                                     onToggleDesktop = { viewModel.toggleDesktopMode() },
@@ -334,7 +455,8 @@ fun BrowserScreen(
                         }
                     }
 
-                    // Page load line (2dp determinate Primary color line)
+                    HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
+
                     if (uiState.isLoading && uiState.progress in 1..99) {
                         LinearProgressIndicator(
                             progress = { uiState.progress / 100f },
@@ -354,16 +476,12 @@ fun BrowserScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Fullscreen video overlay (Rule B13)
             if (uiState.isFullscreen && viewModel.fullscreenCustomView != null) {
                 AndroidView(
-                    factory = {
-                        viewModel.fullscreenCustomView!!
-                    },
+                    factory = { viewModel.fullscreenCustomView!! },
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
-                // Main WebView
                 AndroidView(
                     factory = {
                         viewModel.session.updateContext(it)
@@ -377,16 +495,12 @@ fun BrowserScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Start Page (when no page loaded)
                 if (uiState.url.isEmpty()) {
                     StartPageView(
-                        onFocusAddress = {
-                            isAddressEditing = true
-                        }
+                        onFocusAddress = { viewModel.setAddressEditing(true) }
                     )
                 }
 
-                // Error Views (§3a)
                 uiState.error?.let { err ->
                     BrowserErrorView(
                         errorType = err,
@@ -403,32 +517,113 @@ fun BrowserScreen(
         }
     }
 
-    // Bottom Sheets
     if (showNothingFoundSheet) {
         NothingFoundSheet(
             onDismiss = { showNothingFoundSheet = false },
             onFetchThisPage = {
                 if (uiState.url.isNotEmpty()) {
-                    onNavigateToFetchResults(uiState.url)
+                    openQuickSheetForPageFetch(uiState.url)
                 }
             }
         )
     }
 
-    if (showFoundSheet) {
-        FoundOnPageSheet(
-            captures = uiState.activePageCaptures,
-            onDismiss = { showFoundSheet = false },
-            onSelectCapture = { capture ->
-                showFoundSheet = false
-                onQuickDownloadForCapture(capture)
+    if (showVideosFoundSheet) {
+        VideosFoundSheet(
+            entries = uiState.sessionEntries,
+            onDismiss = { showVideosFoundSheet = false },
+            onSelectVideo = { entry ->
+                showVideosFoundSheet = false
+                openQuickSheetForEntry(entry, fromList = true)
             }
+        )
+    }
+
+    if (quickSheet.isOpen) {
+        val entry = quickSheet.targetEntry
+        val sheetUrl = quickSheet.targetUrl ?: uiState.url
+        val host = entry?.host ?: runCatching { Uri.parse(sheetUrl).host }.getOrNull().orEmpty()
+        val isNewPipeEntry = entry?.kind == CaptureKind.PAGE && MediaDetector.isNewPipeStreamPage(entry.url)
+        val activeTab = if (quickSheet.selectedTabName == QuickTab.AUDIO.name) QuickTab.AUDIO else QuickTab.VIDEO
+
+        QuickDownloadSheet(
+            origin = SheetOrigin.BROWSER,
+            fetchResult = quickSheet.fetchResult,
+            routeError = quickSheet.routeError,
+            isLoading = quickSheet.isLoading,
+            retryStatus = quickSheet.retryStatus,
+            sourceUrl = sheetUrl,
+            placeholderTitle = entry?.displayTitle ?: uiState.title.ifBlank { null },
+            placeholderThumb = entry?.posterUrl,
+            sourceLabel = if (host.isNotBlank()) "from $host" else "from Browser",
+            multiAudioEnabled = settings.multiAudioTrackEnabled,
+            initialTab = activeTab,
+            initialSelectedStreamId = quickSheet.selectedStreamId,
+            isNewPipeBrowserEntry = isNewPipeEntry,
+            onTabChanged = { tab ->
+                viewModel.setQuickSelection(tabName = tab.name)
+                coroutineScope.launch { app.settingsRepository.setLastQuickTab(tab.name) }
+            },
+            onDownload = { stream, result ->
+                viewModel.closeQuickSheet()
+                val item = DownloadItem(
+                    id = UUID.randomUUID().toString(),
+                    title = result.pageTitle ?: entry?.displayTitle ?: "Video",
+                    thumbnailUrl = result.thumbnailUrl ?: entry?.posterUrl,
+                    sourceUrl = sheetUrl,
+                    selection = StreamSelection(
+                        mix = stream.takeIf { it.kind == StreamKind.MIX },
+                        video = stream.takeIf { it.kind == StreamKind.VIDEO_ONLY },
+                        audio = listOfNotNull(stream.takeIf { it.kind == StreamKind.AUDIO_ONLY }),
+                    ),
+                    headers = result.headers,
+                    status = DownloadStatus.QUEUED,
+                    outputContainer = stream.container,
+                    durationMs = result.durationMs ?: entry?.durationMs,
+                )
+                startDownload(item)
+            },
+            onMoreOptions = { tab, chosenStream, result ->
+                viewModel.setQuickSelection(tabName = tab.name, streamId = chosenStream?.id)
+                onNavigateToFetchResults(
+                    FetchHandoff(
+                        result = result,
+                        initialTab = tab.name,
+                        preselectedStreamId = chosenStream?.id,
+                        fromShare = false,
+                    )
+                )
+            },
+            onReloadPage = {
+                viewModel.closeQuickSheet()
+                viewModel.reload()
+            },
+            onRetry = {
+                resolveForQuickSheet(entry, sheetUrl)
+            },
+            onRetryWithCookies = {
+                resolveForQuickSheet(entry, sheetUrl, forceCookies = true)
+            },
+            onTryDirect = {
+                resolveForQuickSheet(entry, sheetUrl, forceDirect = true)
+            },
+            onCheckUpdates = {
+                viewModel.closeQuickSheet()
+                onNavigateToUpdates()
+            },
+            onDismiss = {
+                viewModel.closeQuickSheet()
+                if (quickSheet.reopenVideosFoundOnBack && uiState.sessionEntries.size >= 2) {
+                    showVideosFoundSheet = true
+                }
+            },
         )
     }
 }
 
 @Composable
 private fun StartPageView(onFocusAddress: () -> Unit) {
+    val actionGradient = LocalActionGradient.current
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -441,22 +636,17 @@ private fun StartPageView(onFocusAddress: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            // 64dp gradient circle with public/globe icon
             Box(
                 modifier = Modifier
                     .size(64.dp)
                     .clip(CircleShape)
-                    .background(
-                        Brush.linearGradient(
-                            listOf(Color(0xFF6A4DFF), Color(0xFF2B6FE0))
-                        )
-                    ),
+                    .background(actionGradient),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Filled.Public,
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = MaterialTheme.colorScheme.onPrimary,
                     modifier = Modifier.size(32.dp)
                 )
             }
@@ -465,7 +655,7 @@ private fun StartPageView(onFocusAddress: () -> Unit) {
 
             Text(
                 text = "Open any video page",
-                style = MaterialTheme.typography.titleLarge,
+                style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
 
@@ -473,9 +663,9 @@ private fun StartPageView(onFocusAddress: () -> Unit) {
 
             Text(
                 text = "Type a link or search above. Play a video and VidGrab will catch it.",
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                textAlign = TextAlign.Center
             )
         }
     }
@@ -488,6 +678,7 @@ private fun BrowserErrorView(
     onRetry: () -> Unit,
     onGoBack: () -> Unit
 ) {
+    val chips = LocalChipPalette.current
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -517,18 +708,17 @@ private fun BrowserErrorView(
                 BrowserErrorType.PAGE_ERROR -> errorMessage ?: "An error occurred while loading the page."
             }
 
-            // 64dp Error container circle
             Box(
                 modifier = Modifier
                     .size(64.dp)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.errorContainer),
+                    .background(chips.errorFill),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error,
+                    tint = chips.errorText,
                     modifier = Modifier.size(32.dp)
                 )
             }
@@ -537,7 +727,7 @@ private fun BrowserErrorView(
 
             Text(
                 text = title,
-                style = MaterialTheme.typography.titleLarge,
+                style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
 
@@ -545,9 +735,9 @@ private fun BrowserErrorView(
 
             Text(
                 text = body,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                textAlign = TextAlign.Center
             )
 
             Spacer(modifier = Modifier.height(24.dp))

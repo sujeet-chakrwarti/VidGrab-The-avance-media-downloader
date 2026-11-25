@@ -1,8 +1,9 @@
 package com.videodownloader.app
 
 import android.app.Application
-import android.os.Environment
 import androidx.room.Room
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.videodownloader.app.data.browser.CapturedVideoDao
 import com.videodownloader.app.data.engine.DownloadRouter
 import com.videodownloader.app.data.engine.FfmpegRemuxer
@@ -10,15 +11,19 @@ import com.videodownloader.app.data.engine.N3u8DlEngine
 import com.videodownloader.app.data.engine.NewPipeEngine
 import com.videodownloader.app.data.engine.YtDlpEngine
 import com.videodownloader.app.data.local.DownloadDatabase
+import com.videodownloader.app.data.model.FetchHandoff
 import com.videodownloader.app.data.notification.registerNotificationChannels
 import com.videodownloader.app.data.repository.DownloadRepository
 import com.videodownloader.app.data.repository.SettingsRepository
+import com.videodownloader.app.data.storage.StoragePublisher
+import com.videodownloader.app.data.update.EngineBootstrap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import java.io.File
-import java.security.KeyStore
 
 class VideoDownloaderApp : Application() {
 
@@ -32,82 +37,97 @@ class VideoDownloaderApp : Application() {
         private set
     lateinit var downloadRouter: DownloadRouter
         private set
+    lateinit var updateManager: com.videodownloader.app.data.update.UpdateManager
+        private set
     val capturedVideoDao: CapturedVideoDao
         get() = database.capturedVideoDao()
 
-    /** In-memory hand-off of a Fetch result from Home -> Fetch Results screen, keyed by fetchId (§4.3 "no re-fetch"). */
-    val fetchResultCache = mutableMapOf<String, com.videodownloader.app.data.model.FetchResult>()
+    /** In-memory hand-off from Home or Quick Download -> Fetch Results screen (§4.3, Design §7). */
+    val fetchResultCache = mutableMapOf<String, FetchHandoff>()
+
+    private val _globalSnackbars = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val globalSnackbars = _globalSnackbars.asSharedFlow()
+
+    fun emitSnackbar(message: String) {
+        _globalSnackbars.tryEmit(message)
+    }
 
     override fun onCreate() {
         super.onCreate()
+
+        // §8.4 EngineBootstrap runs BEFORE any engine initializes
+        EngineBootstrap.applyStagedOnBoot(this)
+
         registerNotificationChannels(this)
 
         database = Room.databaseBuilder(this, DownloadDatabase::class.java, "downloads.db")
+            .addMigrations(MIGRATION_2_3)
             .fallbackToDestructiveMigration()
             .build()
         downloadRepository = DownloadRepository(database.downloadDao())
         settingsRepository = SettingsRepository(this)
+        updateManager = com.videodownloader.app.data.update.UpdateManager(this)
 
         val ytDlpEngine = YtDlpEngine(this)
         val n3u8Engine = N3u8DlEngine(this)
         val newPipeEngine = NewPipeEngine(this)
-        downloadRouter = DownloadRouter(ytDlpEngine, n3u8Engine, FfmpegRemuxer(this), newPipeEngine)
+        downloadRouter = DownloadRouter(this, ytDlpEngine, n3u8Engine, FfmpegRemuxer(this), newPipeEngine)
 
-        applicationScope.launch {
-            if (!com.videodownloader.app.service.DownloadForegroundService.isRunning) {
+        applicationScope.launch(Dispatchers.IO) {
+            val isServiceRunning = com.videodownloader.app.service.DownloadForegroundService.isRunning
+            if (!isServiceRunning) {
                 downloadRepository.onAppStart()
             }
-        }
 
-        // Clean up legacy v2 files and stale captures (> 7 days) (§3.4, §3.11)
-        applicationScope.launch(Dispatchers.IO) {
-            runV3Cleanup()
-        }
+            // §2.4 step 5: Clean orphaned staging dirs & orphaned IS_PENDING=1 MediaStore entries
+            val knownIds = downloadRepository.getAllIds()
+            val activeIds = if (isServiceRunning) knownIds else emptySet()
+            StoragePublisher.cleanupOrphansOnStartup(this@VideoDownloaderApp, knownIds, activeIds)
 
-        // Pre-initialize NewPipe Extractor in background so the very first extraction is instant
-        applicationScope.launch(Dispatchers.IO) {
-            try {
-                NewPipeEngine.ensureInitialized()
-            } catch (_: Exception) {}
-        }
-
-        // Auto-update yt-dlp on every app start to keep extractors fresh.
-        applicationScope.launch {
-            try {
-                ytDlpEngine.updateYtDlp()
-            } catch (_: Exception) {}
-        }
-    }
-
-    private suspend fun runV3Cleanup() {
-        try {
-            // Delete legacy noBackupFilesDir/ca/
-            val caDir = File(noBackupFilesDir, "ca")
-            if (caDir.exists()) {
-                caDir.deleteRecursively()
-            }
-
-            // Delete legacy keystore key
-            try {
-                val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-                if (ks.containsAlias("vidgrab_ca_wrap")) {
-                    ks.deleteEntry("vidgrab_ca_wrap")
-                }
-            } catch (_: Exception) {}
-
-            // Delete exported legacy cert from public downloads
-            try {
-                val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                val certFile = File(publicDownloads, "VidGrab_CA.crt")
-                if (certFile.exists()) {
-                    certFile.delete()
-                }
-            } catch (_: Exception) {}
-
-            // 7-day capture retention cleanup
+            // §3.4: 7-day detected entries cleanup & 200 entry global limit
             val sevenDaysAgo = System.currentTimeMillis() - (7L * 24 * 60 * 60 * 1000)
             capturedVideoDao.deleteOlderThan(sevenDaysAgo)
             capturedVideoDao.trimGlobal(200)
-        } catch (_: Exception) {}
+
+            // §8.5: Clean old update APKs > 7 days from cacheDir
+            runCatching {
+                val updatesCache = File(cacheDir, "updates")
+                if (updatesCache.exists()) {
+                    updatesCache.walkBottomUp().forEach { f ->
+                        if (f.isFile && f.name.endsWith(".apk") && f.lastModified() < sevenDaysAgo) {
+                            f.delete()
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pre-initialize NewPipe Extractor in background so first extraction is fast.
+        // Note: §8.2 / §10 explicitly forbid automatic background update downloads on startup.
+        applicationScope.launch(Dispatchers.IO) {
+            runCatching { NewPipeEngine.ensureInitialized() }
+        }
+    }
+
+    companion object {
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE download_items ADD COLUMN outputUri TEXT")
+                db.execSQL("ALTER TABLE download_items ADD COLUMN displayName TEXT")
+                db.execSQL("ALTER TABLE download_items ADD COLUMN mimeType TEXT")
+                db.execSQL("ALTER TABLE download_items ADD COLUMN durationMs INTEGER")
+
+                db.execSQL("ALTER TABLE detected_videos ADD COLUMN sessionId TEXT")
+                db.execSQL("ALTER TABLE detected_videos ADD COLUMN title TEXT")
+                db.execSQL("ALTER TABLE detected_videos ADD COLUMN resolveState TEXT NOT NULL DEFAULT 'PENDING'")
+                db.execSQL("ALTER TABLE detected_videos ADD COLUMN streamCount INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE detected_videos ADD COLUMN maxHeight INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE detected_videos ADD COLUMN audioOnly INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE detected_videos ADD COLUMN streamsJson TEXT")
+                db.execSQL("ALTER TABLE detected_videos ADD COLUMN childKeys TEXT")
+                db.execSQL("ALTER TABLE detected_videos ADD COLUMN resolvedAt INTEGER")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_detected_videos_sessionId ON detected_videos(sessionId)")
+            }
+        }
     }
 }

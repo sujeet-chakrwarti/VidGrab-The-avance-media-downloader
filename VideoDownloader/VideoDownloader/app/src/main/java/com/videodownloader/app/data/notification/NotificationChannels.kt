@@ -32,7 +32,7 @@ fun registerNotificationChannels(context: Context) {
     )
     manager.createNotificationChannel(
         NotificationChannel(
-            CHANNEL_UPDATES, "App Updates", NotificationManager.IMPORTANCE_DEFAULT
+            CHANNEL_UPDATES, "Updates", NotificationManager.IMPORTANCE_LOW
         )
     )
 }

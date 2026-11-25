@@ -1,5 +1,6 @@
 package com.videodownloader.app.ui.browser
 
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -23,9 +24,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -39,14 +42,23 @@ fun DownloadIconWithCount(
     modifier: Modifier = Modifier
 ) {
     val view = LocalView.current
+    val context = LocalContext.current
     var prevCount by remember { mutableIntStateOf(count) }
     var scaleTarget by remember { mutableFloatStateOf(1f) }
     var showTipBubble by remember { mutableStateOf(false) }
     var tipShownThisSession by remember { mutableStateOf(false) }
 
+    val removeAnimations = remember {
+        runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        }.getOrDefault(false)
+    }
+
     LaunchedEffect(count) {
         if (count > prevCount) {
-            scaleTarget = 1.2f
+            if (!removeAnimations) {
+                scaleTarget = 1.2f
+            }
             try {
                 view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             } catch (_: Exception) {}
@@ -70,25 +82,28 @@ fun DownloadIconWithCount(
 
     val scale by animateFloatAsState(
         targetValue = scaleTarget,
-        animationSpec = tween(durationMillis = 150),
+        animationSpec = tween(durationMillis = if (removeAnimations) 100 else 150),
         label = "DownloadIconScale"
     )
 
+    // Design spec §4: exact content descriptions
     val contentDesc = when {
         count <= 0 -> "No videos found yet"
-        count == 1 -> "1 video found on this page"
-        else -> "$count videos found on this page"
+        count == 1 -> "1 video found"
+        else -> "$count videos found"
     }
 
     Box(
         modifier = modifier,
         contentAlignment = Alignment.Center
     ) {
-        // Main 48dp touch target
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .semantics { contentDescription = contentDesc }
+                .semantics {
+                    contentDescription = contentDesc
+                    liveRegion = LiveRegionMode.Polite
+                }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
@@ -99,7 +114,6 @@ fun DownloadIconWithCount(
             contentAlignment = Alignment.Center
         ) {
             if (count > 0) {
-                // 40dp visible Primary container circle
                 Box(
                     modifier = Modifier
                         .size(40.dp)
@@ -116,7 +130,6 @@ fun DownloadIconWithCount(
                     )
                 }
 
-                // Badge pill
                 val badgeText = if (count > 9) "9+" else count.toString()
                 Box(
                     modifier = Modifier
@@ -131,14 +144,13 @@ fun DownloadIconWithCount(
                 ) {
                     Text(
                         text = badgeText,
-                        color = Color.White,
+                        color = MaterialTheme.colorScheme.onPrimary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         lineHeight = 11.sp
                     )
                 }
             } else {
-                // 0 items: outline icon in On-surface variant, no circle fill, no badge
                 Icon(
                     imageVector = Icons.Outlined.Download,
                     contentDescription = null,
@@ -148,14 +160,14 @@ fun DownloadIconWithCount(
             }
         }
 
-        // Tip bubble (§3a)
+        // Tip bubble (§4) — inverse surface fill, shown once per browser session for 3 s
         AnimatedVisibility(
             visible = showTipBubble,
-            enter = fadeIn(tween(150)),
-            exit = fadeOut(tween(150)),
+            enter = fadeIn(tween(if (removeAnimations) 100 else 150)),
+            exit = fadeOut(tween(if (removeAnimations) 100 else 150)),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .offset(y = 36.dp)
+                .offset(y = 38.dp)
         ) {
             Box(
                 modifier = Modifier

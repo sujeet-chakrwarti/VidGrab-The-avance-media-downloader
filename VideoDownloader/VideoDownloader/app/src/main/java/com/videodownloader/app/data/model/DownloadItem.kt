@@ -1,8 +1,8 @@
 package com.videodownloader.app.data.model
 
-enum class DownloadStatus { QUEUED, ACTIVE, PAUSED, COMPLETED, FAILED }
+enum class DownloadStatus { QUEUED, ACTIVE, MERGING, SAVING, PAUSED, COMPLETED, FAILED }
 
-/** One row in the Download Manager (§4.6). Persisted so it survives process death (§7). */
+/** One row in the Download Manager (§4.6 / §2.4). Persisted so it survives process death (§7). */
 data class DownloadItem(
     val id: String,
     val title: String,
@@ -15,8 +15,11 @@ data class DownloadItem(
     val speedBytesPerSec: Long = 0,
     val etaSeconds: Long? = null,
     val finalSizeBytes: Long? = null,
-    val outputFilePath: String? = null,
+    val outputUri: String? = null,       // content:// destination URI (§2.4)
+    val displayName: String? = null,     // sanitized final filename e.g. "Title.mp4"
+    val mimeType: String? = null,        // e.g. "video/mp4" or "audio/mp4"
     val outputContainer: String = "mp4", // falls back to "mkv" per §4.3 container rule
+    val durationMs: Long? = null,
     val retryCount: Int = 0,
     val errorMessage: String? = null,
     val createdAtMillis: Long = System.currentTimeMillis(),

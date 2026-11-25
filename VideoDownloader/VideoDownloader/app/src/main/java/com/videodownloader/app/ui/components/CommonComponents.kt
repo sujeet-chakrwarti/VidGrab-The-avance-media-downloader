@@ -1,8 +1,9 @@
 package com.videodownloader.app.ui.components
 
-import androidx.compose.animation.core.animateFloatAsState
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.os.Build
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -12,23 +13,26 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.videodownloader.app.ui.theme.LocalActionGradient
+import com.videodownloader.app.ui.theme.LocalIsDarkTheme
+import com.videodownloader.app.ui.theme.tabular
 
 /**
- * Main action gradient button used across all screens (§1 & §10 Component Inventory).
- * Uses Action Gradient when enabled, SurfaceVariant when disabled.
+ * Main action gradient button used across all screens (§1 & §13 Component Inventory).
+ * Uses Action Gradient when enabled, SurfaceVariant (38% text opacity) when disabled.
  */
 @Composable
 fun GradientButton(
@@ -36,12 +40,15 @@ fun GradientButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    visuallyDisabled: Boolean = false,
     icon: ImageVector? = null,
     height: Dp = 56.dp,
     isLoading: Boolean = false,
 ) {
     val gradient = LocalActionGradient.current
     val shape = RoundedCornerShape(28.dp)
+    val onGradientColor = MaterialTheme.colorScheme.onPrimary
+    val showActiveLook = (enabled && !visuallyDisabled) || isLoading
 
     Box(
         modifier = modifier
@@ -49,7 +56,7 @@ fun GradientButton(
             .height(height)
             .clip(shape)
             .then(
-                if (enabled && !isLoading) {
+                if (showActiveLook) {
                     Modifier.background(gradient)
                 } else {
                     Modifier.background(MaterialTheme.colorScheme.surfaceVariant)
@@ -59,11 +66,24 @@ fun GradientButton(
         contentAlignment = Alignment.Center,
     ) {
         if (isLoading) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(20.dp),
-                color = Color.White,
-                strokeWidth = 2.dp,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    color = onGradientColor,
+                    strokeWidth = 2.dp,
+                )
+                if (text.isNotBlank()) {
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = onGradientColor,
+                    )
+                }
+            }
         } else {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -73,7 +93,7 @@ fun GradientButton(
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
-                        tint = if (enabled) Color.White else Color(0xFFA9A6B8),
+                        tint = if (showActiveLook) onGradientColor else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
                         modifier = Modifier.size(20.dp),
                     )
                     Spacer(Modifier.width(8.dp))
@@ -81,7 +101,7 @@ fun GradientButton(
                 Text(
                     text = text,
                     style = MaterialTheme.typography.labelLarge,
-                    color = if (enabled) Color.White else Color(0xFFA9A6B8),
+                    color = if (showActiveLook) onGradientColor else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
                 )
             }
         }
@@ -89,13 +109,14 @@ fun GradientButton(
 }
 
 /**
- * Floating bottom navigation bar matching Section 2 of the design spec.
- * Pill shape, 64dp high, 16dp margins, selected pill container, badge counts.
+ * Floating bottom navigation bar matching Design Spec §2:
+ * Pill shape, 64 dp high, 16 dp side margin, 12 dp above gesture area, Surface at 92% opacity.
  */
 data class BottomNavItem(
     val route: String,
     val label: String,
     val icon: ImageVector,
+    val selectedIcon: ImageVector = icon,
     val badgeCount: Int = 0,
 )
 
@@ -106,6 +127,13 @@ fun FloatingBottomBar(
     onNavigate: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val isDark = LocalIsDarkTheme.current
+    val surfaceAlpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.92f else 1f
+    val blurModifier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        // Subtle backing blur surface layer underneath content via translucent surface
+        Modifier
+    } else Modifier
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -117,14 +145,19 @@ fun FloatingBottomBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(64.dp)
-                .shadow(
-                    elevation = 8.dp,
-                    shape = RoundedCornerShape(32.dp),
-                    ambientColor = Color(0x1A5B47FF),
-                    spotColor = Color(0x2E5B47FF),
-                ),
+                .then(
+                    if (!isDark) {
+                        Modifier.shadow(
+                            elevation = 8.dp,
+                            shape = RoundedCornerShape(32.dp),
+                            ambientColor = Color(0x145B47FF),
+                            spotColor = Color(0x1F5B47FF),
+                        )
+                    } else Modifier
+                )
+                .then(blurModifier),
             shape = RoundedCornerShape(32.dp),
-            color = MaterialTheme.colorScheme.surface,
+            color = MaterialTheme.colorScheme.surface.copy(alpha = surfaceAlpha),
             border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         ) {
             Row(
@@ -175,7 +208,7 @@ private fun FloatingNavButton(
                 horizontalArrangement = Arrangement.Center,
             ) {
                 Icon(
-                    imageVector = item.icon,
+                    imageVector = item.selectedIcon,
                     contentDescription = item.label,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(22.dp),
@@ -189,8 +222,7 @@ private fun FloatingNavButton(
             }
         } else {
             Box(
-                modifier = Modifier
-                    .size(48.dp),
+                modifier = Modifier.size(48.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -205,15 +237,17 @@ private fun FloatingNavButton(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .offset(x = 2.dp, y = 2.dp)
-                            .size(18.dp)
+                            .height(18.dp)
+                            .widthIn(min = 18.dp)
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary),
+                            .background(MaterialTheme.colorScheme.primary)
+                            .padding(horizontal = 4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = countText,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = Color.White,
+                            style = MaterialTheme.typography.labelSmall.tabular().copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onPrimary,
                         )
                     }
                 }
@@ -223,14 +257,14 @@ private fun FloatingNavButton(
 }
 
 /**
- * Top bar header icon for Home screen: 32dp gradient rounded square with download icon.
+ * Top bar header icon for Home screen: 32 dp gradient rounded square with download icon.
  */
 @Composable
 fun AppHeaderIcon(modifier: Modifier = Modifier) {
     val gradient = LocalActionGradient.current
     Box(
         modifier = modifier
-            .size(36.dp)
+            .size(32.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(gradient),
         contentAlignment = Alignment.Center,
@@ -238,14 +272,14 @@ fun AppHeaderIcon(modifier: Modifier = Modifier) {
         Icon(
             imageVector = Icons.Filled.CloudDownload,
             contentDescription = null,
-            tint = Color.White,
-            modifier = Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier.size(18.dp),
         )
     }
 }
 
 /**
- * Reusable chip pill tag (e.g. "Best", "Auto-merged", "YouTube", "2 videos").
+ * Reusable chip pill tag (e.g. "Best", "Auto-merged", "YouTube", "2 videos", status chips).
  */
 @Composable
 fun PillChip(
@@ -256,6 +290,7 @@ fun PillChip(
 ) {
     Box(
         modifier = modifier
+            .defaultMinSize(minHeight = 20.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(backgroundColor)
             .padding(horizontal = 8.dp, vertical = 3.dp),
@@ -263,7 +298,7 @@ fun PillChip(
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelSmall.tabular().copy(fontWeight = FontWeight.SemiBold),
             color = contentColor,
         )
     }

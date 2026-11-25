@@ -109,12 +109,14 @@
                 var src = el.currentSrc || el.src;
                 var duration = (isFinite(el.duration) && el.duration > 0) ? Math.round(el.duration * 1000) : 0;
                 var poster = (el.tagName === 'VIDEO' && el.poster) ? el.poster : '';
+                var mediaTitle = el.getAttribute('title') || el.getAttribute('aria-label') || '';
 
                 sendMessage({
                     type: 'MEDIA_PLAYING',
                     src: src || '',
                     durationMs: duration,
                     posterUrl: poster,
+                    mediaTitle: mediaTitle,
                     isAudio: el.tagName === 'AUDIO'
                 });
             } catch (e) {}

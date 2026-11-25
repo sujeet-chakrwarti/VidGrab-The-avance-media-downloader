@@ -1,46 +1,64 @@
 package com.videodownloader.app.ui.fetchresults
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
-import com.videodownloader.app.data.engine.DownloadRouter
 import com.videodownloader.app.data.model.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import java.util.UUID
 
 data class FetchResultsUiState(
     val result: FetchResult? = null,
     val selection: StreamSelection = StreamSelection(),
     val multiAudioEnabled: Boolean = false,
-    val isDownloading: Boolean = false,
+    val startWithAudioExpanded: Boolean = false,
 )
 
-class FetchResultsViewModel(
-    private val router: DownloadRouter,
-    private val onEnqueue: (DownloadItem) -> Unit,
-) : ViewModel() {
+class FetchResultsViewModel : ViewModel() {
 
     private val _uiState = MutableStateFlow(FetchResultsUiState())
     val uiState: StateFlow<FetchResultsUiState> = _uiState.asStateFlow()
 
-    fun load(result: FetchResult, multiAudioEnabled: Boolean) {
+    fun load(handoff: FetchHandoff, multiAudioEnabled: Boolean) {
+        val res = handoff.result
+        val fromAudio = handoff.initialTab == "AUDIO"
+        val preId = handoff.preselectedStreamId
+
+        val initialSelection = if (fromAudio) {
+            val chosenAudio = res.audioOnlyStreams.firstOrNull { it.id == preId }
+                ?: res.audioOnlyStreams.firstOrNull()
+            StreamSelection(
+                mix = null,
+                audio = listOfNotNull(chosenAudio),
+            )
+        } else {
+            val chosenMix = res.mixStreams.firstOrNull { it.id == preId }
+                ?: res.mixStreams.firstOrNull()
+            StreamSelection(mix = chosenMix)
+        }
+
         _uiState.value = FetchResultsUiState(
-            result = result,
-            selection = StreamSelection(mix = result.mixStreams.firstOrNull()), // default = highest quality
+            result = res,
+            selection = initialSelection,
             multiAudioEnabled = multiAudioEnabled,
+            startWithAudioExpanded = fromAudio,
         )
     }
 
-    /** §4.3 selection rule: Mix clears/disables Video+Audio and vice versa. */
+    /** §4.3 / Design §6 selection rule: Mix clears Video+Audio; deselecting both Video+Audio restores best Mix. */
     fun onSelectMix(stream: StreamFormat) {
-        _uiState.update { it.copy(selection = StreamSelection(mix = stream)) }
+        _uiState.update { it.copy(selection = it.selection.copy(mix = stream, video = null, audio = emptyList())) }
     }
 
     fun onSelectVideo(stream: StreamFormat?) {
-        _uiState.update {
-            it.copy(selection = it.selection.copy(mix = null, video = stream))
+        _uiState.update { state ->
+            val nextAudio = state.selection.audio
+            if (stream == null && nextAudio.isEmpty()) {
+                val defaultMix = state.result?.mixStreams?.firstOrNull()
+                state.copy(selection = state.selection.copy(mix = defaultMix, video = null, audio = emptyList()))
+            } else {
+                state.copy(selection = state.selection.copy(mix = null, video = stream))
+            }
         }
     }
 
@@ -52,7 +70,12 @@ class FetchResultsViewModel(
             } else {
                 if (current.contains(stream)) emptyList() else listOf(stream)
             }
-            state.copy(selection = state.selection.copy(mix = null, audio = newAudio))
+            if (state.selection.video == null && newAudio.isEmpty()) {
+                val defaultMix = state.result?.mixStreams?.firstOrNull()
+                state.copy(selection = state.selection.copy(mix = defaultMix, video = null, audio = emptyList()))
+            } else {
+                state.copy(selection = state.selection.copy(mix = null, audio = newAudio))
+            }
         }
     }
 
@@ -70,13 +93,11 @@ class FetchResultsViewModel(
     fun onToggleThumbnail(checked: Boolean) =
         _uiState.update { it.copy(selection = it.selection.copy(includeThumbnail = checked)) }
 
-    fun onDownload(outputDir: String, threadCount: Int, context: android.content.Context) {
+    fun buildDownloadItem(): DownloadItem? {
         val state = _uiState.value
-        val result = state.result ?: return
-        if (!state.selection.isValid) return
-
-        _uiState.update { it.copy(isDownloading = true) }
-        val item = DownloadItem(
+        val result = state.result ?: return null
+        if (!state.selection.isValid) return null
+        return DownloadItem(
             id = UUID.randomUUID().toString(),
             title = result.pageTitle ?: result.sourceUrl,
             thumbnailUrl = result.thumbnailUrl,
@@ -85,21 +106,18 @@ class FetchResultsViewModel(
             headers = result.headers,
             status = DownloadStatus.QUEUED,
             outputContainer = pickContainer(state.selection),
+            durationMs = result.durationMs,
         )
-        onEnqueue(item)
-        // Delegate to the foreground service so the download survives navigation/ViewModel clearing.
-        val intent = android.content.Intent(context, com.videodownloader.app.service.DownloadForegroundService::class.java).apply {
-            action = com.videodownloader.app.service.DownloadForegroundService.ACTION_START_QUEUE
-        }
-        runCatching { androidx.core.content.ContextCompat.startForegroundService(context, intent) }
     }
 
-    private fun pickContainer(selection: StreamSelection): String {
-        // §4.3: MP4 when selected streams are MP4-compatible, else MKV so the remux
-        // never fails for lack of a compatible container. Multi-track audio always -> MKV.
+    fun pickContainer(selection: StreamSelection): String {
         if (selection.audio.size > 1) return "mkv"
         val streams = listOfNotNull(selection.mix, selection.video) + selection.audio
-        val allMp4 = streams.all { it.container in listOf("mp4", "m4a", "m4v") }
+        val allMp4 = streams.all {
+            val cont = it.container.lowercase()
+            val vBad = it.codec.contains("vp9", true) || it.codec.contains("av1", true) || it.codec.contains("av01", true)
+            cont in listOf("mp4", "m4a", "m4v") && !vBad
+        }
         return if (allMp4) "mp4" else "mkv"
     }
 }

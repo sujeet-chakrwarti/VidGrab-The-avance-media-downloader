@@ -1,22 +1,19 @@
 package com.videodownloader.app.data.engine
 
 import android.content.Context
+import android.util.Log
 import com.videodownloader.app.data.model.*
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
-import com.yausername.youtubedl_android.mapper.VideoFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 
 /**
- * Wraps `io.github.junkfood02.youtubedl-android`. Handles:
- *  - page-URL extraction -> FetchResult (§2.1)
- *  - direct progressive downloads (yt-dlp's own downloader)
- *
- * NOTE: youtubedl-android's exact API surface shifts between releases — verify method
- * names (`YoutubeDL.getInfo`, `YoutubeDLRequest`, `VideoInfo.formats`) against whatever
- * version is pinned in app/build.gradle.kts before first compile.
+ * Wraps `io.github.junkfood02.youtubedl-android` (§2.1, §2.2).
+ * Uses `--dump-single-json` for extraction so bitrates, language tags, subtitles,
+ * duration, and thumbnails are captured accurately.
  */
 class YtDlpEngine(private val appContext: Context) {
 
@@ -29,43 +26,26 @@ class YtDlpEngine(private val appContext: Context) {
                 initialized = true
             } catch (e: Exception) {
                 throw RuntimeException(
-                    "yt-dlp engine failed to initialize. This device's CPU architecture may not be supported. Error: ${e.message}",
+                    "yt-dlp engine failed to initialize: ${e.message}",
                     e
                 )
             }
         }
     }
 
-    /**
-     * Updates yt-dlp to the latest nightly build in the background.
-     * YouTube frequently breaks older yt-dlp versions; keeping it fresh
-     * is critical for extracting all available formats (especially HD+).
-     */
-    suspend fun updateYtDlp() = withContext(Dispatchers.IO) {
-        try {
-            ensureInitialized()
-            val result = YoutubeDL.getInstance().updateYoutubeDL(
-                appContext,
-                YoutubeDL.UpdateChannel.STABLE
-            )
-            if (result == com.yausername.youtubedl_android.YoutubeDL.UpdateStatus.DONE) {
-                android.util.Log.i("YtDlpEngine", "yt-dlp updated successfully")
-            } else {
-                android.util.Log.d("YtDlpEngine", "yt-dlp already up to date")
-            }
-        } catch (e: Exception) {
-            android.util.Log.w("YtDlpEngine", "yt-dlp update failed (non-fatal): ${e.message}")
-        }
+    suspend fun updateYtDlp(): YoutubeDL.UpdateStatus? = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        YoutubeDL.getInstance().updateYoutubeDL(appContext, YoutubeDL.UpdateChannel.STABLE)
     }
 
     suspend fun extract(url: String, headers: RequestHeaders): RouteResult = withContext(Dispatchers.IO) {
         try {
             ensureInitialized()
             val request = YoutubeDLRequest(url).apply {
+                addOption("--dump-single-json")
                 addOption("--no-playlist")
                 addOption("--no-check-certificates")
-                addOption("--socket-timeout", "10")
-                addOption("--extractor-retries", "1")
+                addOption("--socket-timeout", "15")
                 addOption("--no-warnings")
                 headers.userAgent?.let { addOption("--user-agent", it) }
                 headers.referer?.let { addOption("--referer", it) }
@@ -73,72 +53,105 @@ class YtDlpEngine(private val appContext: Context) {
                 headers.origin?.let { addOption("--add-header", "Origin:$it") }
                 headers.custom.forEach { h -> addOption("--add-header", "${h.key}:${h.value}") }
             }
-            val info = YoutubeDL.getInstance().getInfo(request)
-            val formats: List<VideoFormat> = info.formats.orEmpty()
 
-            if (formats.isEmpty()) return@withContext RouteResult.EmptyFormatList
+            val response = YoutubeDL.getInstance().execute(request, null, null)
+            val rawOut = response.out.orEmpty().trim()
+            if (rawOut.isEmpty()) {
+                return@withContext RouteResult.EmptyFormatList
+            }
+
+            // Pick last JSON line in case warnings preceded JSON
+            val jsonLine = rawOut.lines().lastOrNull { it.trim().startsWith("{") } ?: rawOut
+            val infoJson = JSONObject(jsonLine)
+            val formatsArr = infoJson.optJSONArray("formats")
+            if (formatsArr == null || formatsArr.length() == 0) {
+                return@withContext RouteResult.EmptyFormatList
+            }
+
+            val durationSec = infoJson.optDouble("duration", 0.0).toLong()
+            val durationMs = if (durationSec > 0L) durationSec * 1000L else null
+            val pageTitle = infoJson.optString("title").ifBlank { null }
+            val thumbnailUrl = infoJson.optString("thumbnail").ifBlank { null }
 
             val mix = mutableListOf<StreamFormat>()
             val videoOnly = mutableListOf<StreamFormat>()
             val audioOnly = mutableListOf<StreamFormat>()
 
-            for (f in formats) {
-                // Ignore storyboard / mhtml images / non-media formats (§7)
-                if (f.ext.equals("mhtml", ignoreCase = true)) continue
-                if (f.formatId?.startsWith("sb") == true) continue
-                val hasVideo = !f.vcodec.isNullOrEmpty() && f.vcodec != "none"
-                val hasAudio = !f.acodec.isNullOrEmpty() && f.acodec != "none"
+            for (i in 0 until formatsArr.length()) {
+                val f = formatsArr.optJSONObject(i) ?: continue
+                val ext = f.optString("ext", "")
+                val formatId = f.optString("format_id", "")
+                if (ext.equals("mhtml", ignoreCase = true) || formatId.startsWith("sb")) continue
+
+                val vcodec = f.optString("vcodec", "none")
+                val acodec = f.optString("acodec", "none")
+                val hasVideo = vcodec.isNotBlank() && vcodec != "none"
+                val hasAudio = acodec.isNotBlank() && acodec != "none"
                 if (!hasVideo && !hasAudio) continue
-                val isManifest = f.url?.let { u -> u.contains(".m3u8") || u.contains(".mpd") } ?: false
 
-                val parsedHeight = when {
-                    f.height > 0 -> f.height
-                    f.formatId == "18" -> 360
-                    f.formatId == "22" -> 720
-                    else -> Regex("(\\d{3,4})p").find(f.formatNote.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
-                        ?: Regex("(\\d{3,4})p").find(f.format.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
-                        ?: 0
-                }
+                val directUrl = f.optString("url", "")
+                val isManifest = directUrl.contains(".m3u8", true) || directUrl.contains(".mpd", true)
 
-                val qualityLabel: String = when {
-                    parsedHeight > 0 -> "${parsedHeight}p"
-                    !f.formatNote.isNullOrBlank() -> f.formatNote ?: "media"
-                    f.abr > 0 -> "${f.abr}kbps"
-                    else -> "media"
-                }
-
-                val estimatedSize = when {
-                    f.fileSize > 0 -> f.fileSize
-                    f.fileSizeApproximate > 0 -> f.fileSizeApproximate
-                    else -> {
-                        val clen = Regex("[?&]clen=([0-9]+)").find(f.url.orEmpty())?.groupValues?.get(1)?.toLongOrNull()
-                        if (clen != null && clen > 0) {
-                            clen
-                        } else {
-                            val totalBitrate = if (f.tbr > 0) f.tbr else if (f.abr > 0) f.abr else 0
-                            val durationSec = info.duration.toLong()
-                            if (totalBitrate > 0 && durationSec > 0) {
-                                (totalBitrate.toLong() * 1000L * durationSec) / 8L
-                            } else null
-                        }
+                val height = f.optInt("height", 0).let { h ->
+                    when {
+                        h > 0 -> h
+                        formatId == "18" -> 360
+                        formatId == "22" -> 720
+                        else -> Regex("(\\d{3,4})p").find(f.optString("format_note"))?.groupValues?.get(1)?.toIntOrNull() ?: 0
                     }
                 }
 
+                val abrKbps = f.optDouble("abr", 0.0).toInt()
+                val tbrKbps = f.optDouble("tbr", 0.0).toInt()
+                val bitrateBps = when {
+                    abrKbps > 0 && !hasVideo -> abrKbps.toLong() * 1000L
+                    tbrKbps > 0 -> tbrKbps.toLong() * 1000L
+                    else -> 0L
+                }
+
+                val qualityLabel = when {
+                    height >= 4320 -> "8K"
+                    height >= 2160 -> "4K"
+                    height > 0 -> "${height}p"
+                    abrKbps > 0 -> "$abrKbps kbps"
+                    f.optString("format_note").isNotBlank() -> f.optString("format_note")
+                    else -> "media"
+                }
+
+                val filesize = f.optLong("filesize", 0L).takeIf { it > 0 }
+                    ?: f.optLong("filesize_approx", 0L).takeIf { it > 0 }
+                    ?: run {
+                        val clen = Regex("[?&]clen=([0-9]+)").find(directUrl)?.groupValues?.get(1)?.toLongOrNull()
+                        if (clen != null && clen > 0) clen
+                        else if (bitrateBps > 0 && durationSec > 0) (bitrateBps * durationSec) / 8L
+                        else null
+                    }
+
+                val lang = f.optString("language", "").ifBlank { null }
+                val langPref = f.optInt("language_preference", 0)
+                val formatNote = f.optString("format_note", "")
+                val isDefaultLang = lang == null || langPref >= 0 || formatNote.contains("original", true) || formatNote.contains("default", true)
+
                 val sf = StreamFormat(
-                    id = f.formatId.orEmpty(),
+                    id = formatId,
                     kind = when {
                         hasVideo && hasAudio -> StreamKind.MIX
                         hasVideo -> StreamKind.VIDEO_ONLY
                         else -> StreamKind.AUDIO_ONLY
                     },
                     qualityLabel = qualityLabel,
-                    codec = "${f.vcodec ?: "-"} / ${f.acodec ?: "-"}",
-                    container = f.ext.orEmpty(),
-                    estimatedSizeBytes = estimatedSize,
-                    effectiveResolutionPx = parsedHeight,
-                    directUrl = f.url.orEmpty(),
+                    codec = "$vcodec / $acodec",
+                    container = ext.ifBlank { if (hasVideo) "mp4" else "m4a" },
+                    estimatedSizeBytes = filesize,
+                    effectiveResolutionPx = height,
+                    languageTag = lang,
+                    languageLabel = lang?.let { java.util.Locale.forLanguageTag(it).displayLanguage.ifBlank { it } },
+                    isDefaultLanguage = isDefaultLang,
+                    bitrateBps = bitrateBps,
+                    directUrl = directUrl,
                     isAdaptiveManifest = isManifest,
                 )
+
                 when (sf.kind) {
                     StreamKind.MIX -> mix += sf
                     StreamKind.VIDEO_ONLY -> videoOnly += sf
@@ -146,40 +159,74 @@ class YtDlpEngine(private val appContext: Context) {
                 }
             }
 
-            // "Virtual mix" rule (§4.3, §0.2): synthesize video+audio pairings for each resolution
-            // so Mix isn't capped at whatever low-res combined stream the site actually serves.
-            val allMix = synthesizeMixStreams(videoOnly, audioOnly, mix)
+            if (mix.isEmpty() && videoOnly.isEmpty() && audioOnly.isEmpty()) {
+                return@withContext RouteResult.EmptyFormatList
+            }
 
-            val subtitles = emptyList<SubtitleTrack>()
+            val subtitles = mutableListOf<SubtitleTrack>()
+            parseSubtitlesObject(infoJson.optJSONObject("subtitles"), isAuto = false, out = subtitles)
+            parseSubtitlesObject(infoJson.optJSONObject("automatic_captions"), isAuto = true, out = subtitles)
 
             val sortedAudioOnly = audioOnly.sortedWith(
-                compareByDescending<StreamFormat> {
-                    Regex("(\\d+)").find(it.qualityLabel)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                }.thenByDescending { it.estimatedSizeBytes ?: 0L }
+                compareByDescending<StreamFormat> { getAudioBitrateKbps(it) }
+                    .thenByDescending { it.estimatedSizeBytes ?: 0L }
             )
 
             RouteResult.Fetched(
                 FetchResult(
                     sourceUrl = url,
-                    pageTitle = info.title,
-                    thumbnailUrl = info.thumbnail,
-                    mixStreams = allMix,
+                    pageTitle = pageTitle,
+                    thumbnailUrl = thumbnailUrl,
+                    mixStreams = mix.sortedByDescending { it.effectiveResolutionPx },
                     videoOnlyStreams = videoOnly.sortedByDescending { it.effectiveResolutionPx },
                     audioOnlyStreams = sortedAudioOnly,
                     subtitles = subtitles,
                     headers = headers,
+                    durationMs = durationMs,
+                    rawStreamCount = mix.size + videoOnly.size + audioOnly.size + subtitles.size,
                 )
             )
         } catch (e: Exception) {
-            // §7: "Surface the underlying yt-dlp error message directly, don't paraphrase it"
-            RouteResult.ExtractorError(e.message ?: e.toString())
+            val rawMsg = e.message ?: e.toString()
+            Log.w("YtDlpEngine", "Extraction failed: $rawMsg")
+            DownloadRouter.classifyErrorMessage(rawMsg)
         }
     }
 
-    suspend fun probeDirectUrl(url: String, headers: RequestHeaders): RouteResult = withContext(Dispatchers.IO) {
-        // A bare direct-media URL still needs to go through yt-dlp's generic extractor
-        // to build a single-entry format list consistent with FetchResult's shape.
-        extract(url, headers)
+    private fun parseSubtitlesObject(
+        obj: JSONObject?,
+        isAuto: Boolean,
+        out: MutableList<SubtitleTrack>,
+    ) {
+        if (obj == null) return
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val langCode = keys.next()
+            if (langCode == "live_chat") continue
+            val tracks = obj.optJSONArray(langCode) ?: continue
+            var chosenUrl: String? = null
+            var chosenName: String? = null
+            for (i in 0 until tracks.length()) {
+                val t = tracks.optJSONObject(i) ?: continue
+                val ext = t.optString("ext", "")
+                val u = t.optString("url", "")
+                if (u.isBlank()) continue
+                if (ext == "srt" || ext == "vtt" || chosenUrl == null) {
+                    chosenUrl = u
+                    chosenName = t.optString("name", "").ifBlank { null }
+                    if (ext == "srt") break
+                }
+            }
+            if (chosenUrl != null) {
+                val label = chosenName ?: java.util.Locale.forLanguageTag(langCode).displayLanguage.ifBlank { langCode }
+                out += SubtitleTrack(
+                    languageCode = langCode,
+                    languageLabel = label,
+                    isAutoGenerated = isAuto,
+                    url = chosenUrl,
+                )
+            }
+        }
     }
 
     suspend fun download(
@@ -189,29 +236,75 @@ class YtDlpEngine(private val appContext: Context) {
         outputDir: String,
         threadCount: Int,
         onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
-    ): EngineDownloadResult = withContext(Dispatchers.IO) {
-        ensureInitialized()
-        try {
-            val outDir = File(outputDir).apply { mkdirs() }
-            val downloadTarget = stream.directUrl.ifEmpty { stream.id }
-            val effectiveThreads = threadCount.coerceIn(1, 32)
+    ): EngineDownloadResult = executeYtDlpDownload(
+        downloadId = downloadId,
+        target = stream.directUrl.ifEmpty { stream.id },
+        formatSelector = if (stream.directUrl.isEmpty()) stream.id else null,
+        stream = stream,
+        headers = headers,
+        outputDir = outputDir,
+        threadCount = threadCount,
+        httpChunkSize = null,
+        onProgress = onProgress,
+    )
 
+    /** §2.1: yt-dlp's direct-URL downloader with `--http-chunk-size 10M` for NewPipe-extracted streams. */
+    suspend fun downloadDirect(
+        downloadId: String,
+        stream: StreamFormat,
+        headers: RequestHeaders,
+        outputDir: String,
+        threadCount: Int,
+        onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+    ): EngineDownloadResult = executeYtDlpDownload(
+        downloadId = downloadId,
+        target = stream.directUrl,
+        formatSelector = null,
+        stream = stream,
+        headers = headers,
+        outputDir = outputDir,
+        threadCount = threadCount,
+        httpChunkSize = "10M",
+        onProgress = onProgress,
+    )
+
+    private suspend fun executeYtDlpDownload(
+        downloadId: String,
+        target: String,
+        formatSelector: String?,
+        stream: StreamFormat,
+        headers: RequestHeaders,
+        outputDir: String,
+        threadCount: Int,
+        httpChunkSize: String?,
+        onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+    ): EngineDownloadResult = withContext(Dispatchers.IO) {
+        try {
+            ensureInitialized()
+            val outDir = File(outputDir).apply { mkdirs() }
+            val effectiveThreads = threadCount.coerceIn(1, 32)
             val ext = stream.container.ifBlank { "mp4" }
             val safeName = stream.qualityLabel.replace(Regex("[^a-zA-Z0-9._-]"), "_")
             val partType = stream.kind.name.lowercase()
             val expectedOutputFile = File(outDir, "dl_${downloadId}_${partType}_${safeName}.$ext")
 
-            val request = YoutubeDLRequest(downloadTarget).apply {
-                if (stream.directUrl.isEmpty()) {
-                    addOption("-f", stream.id)
+            val request = YoutubeDLRequest(target).apply {
+                if (formatSelector != null) {
+                    addOption("-f", formatSelector)
                 }
                 addOption("-N", effectiveThreads.toString())
                 addOption("--concurrent-fragments", effectiveThreads.toString())
-                addOption("-c") // --continue: resume partial .part files
+                if (httpChunkSize != null) {
+                    addOption("--http-chunk-size", httpChunkSize)
+                }
+                addOption("-c") // resume partial .part files
+                addOption("--no-check-certificates")
                 addOption("-o", expectedOutputFile.absolutePath)
                 headers.userAgent?.let { addOption("--user-agent", it) }
                 headers.referer?.let { addOption("--referer", it) }
                 headers.cookie?.let { addOption("--add-header", "Cookie:$it") }
+                headers.origin?.let { addOption("--add-header", "Origin:$it") }
+                headers.custom.forEach { addOption("--add-header", "${it.key}:${it.value}") }
             }
 
             val speedRegex = Regex("(?i)([0-9.]+)(K|M|G)?i?B/s")
@@ -228,19 +321,19 @@ class YtDlpEngine(private val appContext: Context) {
                     }
                     speedBps = (value * multiplier).toLong()
                 }
-                onProgress(progress.toInt(), speedBps, etaSeconds)
+                onProgress(progress.toInt().coerceIn(0, 100), speedBps, etaSeconds)
             }
 
             if (expectedOutputFile.exists() && expectedOutputFile.length() > 0) {
                 EngineDownloadResult.Success(expectedOutputFile.absolutePath)
             } else {
-                // If named with title or alternate extension by yt-dlp, find the newest file
-                val newest = outDir.listFiles()?.filter { it.lastModified() >= expectedOutputFile.lastModified() - 10000 }
+                val newest = outDir.listFiles()
+                    ?.filter { it.isFile && it.length() > 0 && !it.name.endsWith(".part") && it.lastModified() >= expectedOutputFile.lastModified() - 10_000 }
                     ?.maxByOrNull { it.lastModified() }
-                if (newest != null && newest.exists() && newest.length() > 0) {
+                if (newest != null) {
                     EngineDownloadResult.Success(newest.absolutePath)
                 } else {
-                    EngineDownloadResult.Failure("Downloaded file not found in $outputDir")
+                    EngineDownloadResult.Failure("Downloaded file not found in staging")
                 }
             }
         } catch (e: Exception) {

@@ -2,10 +2,22 @@ package com.videodownloader.app.data.browser
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import com.videodownloader.app.VideoDownloaderApp
+import com.videodownloader.app.data.engine.RouteResult
+import com.videodownloader.app.data.model.CustomHeader
+import com.videodownloader.app.data.model.FetchResult
+import com.videodownloader.app.data.model.RequestHeaders
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.StreamingService
 import java.net.URI
@@ -14,20 +26,35 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Core MediaDetector implementing the 9 Network Observer rules (§3.3)
- * and Page Observer signals (§3.3), deduplication (§3.4), and bounded probes (§3.7 B2).
+ * Core MediaDetector implementing V4 §3.3-§3.5 & §3.7 B1-B15:
+ * - 10 Network Observer rules (including Rule 5 child manifest filtering)
+ * - Page Observer signals
+ * - Deduplication by key, keeping fresh (< 10 min) resolved stream lists
+ * - Bounded HTTP Range probes (max 3 concurrent, max 20 per page group, GET Range: bytes=0-0)
+ * - Bounded background Stream Resolution (max 2 concurrent, FIFO oldest-first, maxRetries=0, cancelled on destroy)
  */
 class MediaDetector(
     private val context: Context,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val sessionId: String,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
-    private val database = (context.applicationContext as VideoDownloaderApp).database
+    private val app = context.applicationContext as VideoDownloaderApp
+    private val database = app.database
     private val capturedVideoDao = database.capturedVideoDao()
     private val detectPolicy = DetectPolicy.get(context)
+    private val json = Json { ignoreUnknownKeys = true }
 
-    // Probe concurrency tracking: max 3 concurrent across app, max 20 per page group
+    // Probe concurrency tracking: max 3 concurrent across app, max 20 per page group (§3.7 B2)
     private val activeProbes = AtomicInteger(0)
     private val pageProbeCounts = ConcurrentHashMap<String, AtomicInteger>()
+
+    // Background stream resolution queue: max 2 concurrent, oldest first, retries off (§3.5, B15)
+    private val resolveSemaphore = Semaphore(2)
+    private val resolveQueue = Channel<Long>(Channel.UNLIMITED)
+    private val inFlightOrQueuedIds = ConcurrentHashMap.newKeySet<Long>()
+
+    // Child manifest keys resolved in this browser session (§3.3 rule 5)
+    private val sessionChildKeys = ConcurrentHashMap.newKeySet<String>()
 
     // Page metadata cache: pageUrl -> Pair(title, posterUrl)
     private val pageMetadata = ConcurrentHashMap<String, Pair<String?, String?>>()
@@ -41,12 +68,159 @@ class MediaDetector(
         .followRedirects(true)
         .build()
 
-    // ── Network Observer ──────────────────────────────────────────────
+    init {
+        startResolutionWorker()
+    }
 
-    /**
-     * Inspects a network request on WebView's background thread (rule B1: never blocks).
-     * Returns immediately.
-     */
+    private fun startResolutionWorker() {
+        scope.launch {
+            for (entryId in resolveQueue) {
+                launch {
+                    resolveSemaphore.withPermit {
+                        try {
+                            resolveEntryById(entryId)
+                        } finally {
+                            inFlightOrQueuedIds.remove(entryId)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun enqueueResolution(entryId: Long) {
+        if (entryId <= 0L) return
+        if (inFlightOrQueuedIds.add(entryId)) {
+            resolveQueue.trySend(entryId)
+        }
+    }
+
+    private suspend fun resolveEntryById(entryId: Long) {
+        val entry = capturedVideoDao.findById(entryId) ?: return
+        if (detectPolicy.isIgnored(entry.host)) return
+        if (entry.isStreamsFresh()) return
+
+        val headers = buildRouterHeaders(entry)
+        val multiAudio = runCatching { app.settingsRepository.settingsFlow.first().multiAudioTrackEnabled }.getOrDefault(false)
+
+        when (val outcome = app.downloadRouter.fetch(
+            url = entry.url,
+            headers = headers,
+            maxRetries = 0, // §3.5: retries off during background resolution
+            multiAudioEnabled = multiAudio,
+        )) {
+            is RouteResult.Fetched -> {
+                val res = outcome.result
+                val count = res.reportedStreamCount
+                if (count <= 0) {
+                    if (!entry.drm) {
+                        capturedVideoDao.deleteById(entry.id)
+                    } else {
+                        capturedVideoDao.updateResolution(
+                            id = entry.id,
+                            state = ResolveState.OK,
+                            streamsJson = null,
+                            streamCount = 0,
+                            maxHeight = 0,
+                            audioOnly = false,
+                            childKeys = null,
+                            resolvedAt = System.currentTimeMillis(),
+                            title = res.pageTitle,
+                            posterUrl = res.thumbnailUrl,
+                            durationMs = res.durationMs,
+                        )
+                    }
+                    return
+                }
+
+                val maxMixHeight = res.mixStreams.filter { !it.isSynthesized }.maxOfOrNull { it.effectiveResolutionPx } ?: 0
+                val maxVidHeight = res.videoOnlyStreams.maxOfOrNull { it.effectiveResolutionPx } ?: 0
+                val maxHeight = maxOf(maxMixHeight, maxVidHeight)
+                val audioOnly = res.mixStreams.none { !it.isSynthesized } &&
+                    res.videoOnlyStreams.isEmpty() &&
+                    res.audioOnlyStreams.isNotEmpty()
+
+                // Master manifest child keys (§3.5)
+                val rawChildUrls = buildSet {
+                    addAll(res.childManifestUrls)
+                    if (entry.kind == CaptureKind.HLS || entry.kind == CaptureKind.DASH) {
+                        res.mixStreams.filter { !it.isSynthesized }.forEach { add(it.directUrl) }
+                        res.videoOnlyStreams.forEach { add(it.directUrl) }
+                        res.audioOnlyStreams.forEach { add(it.directUrl) }
+                    }
+                }.filter { it.isNotBlank() && generateKey(it) != entry.key }
+
+                val childKeySet = rawChildUrls.map { generateKey(it) }.toSet()
+                val childKeysJson = if (childKeySet.isNotEmpty()) {
+                    sessionChildKeys.addAll(childKeySet)
+                    capturedVideoDao.deleteByKeysInSession(sessionId, childKeySet)
+                    JSONArray(childKeySet.toList()).toString()
+                } else {
+                    null
+                }
+
+                // Store StreamList without header values (§3.4)
+                val sanitizedResult = res.copy(headers = RequestHeaders())
+                val streamsJson = json.encodeToString(sanitizedResult)
+
+                capturedVideoDao.updateResolution(
+                    id = entry.id,
+                    state = ResolveState.OK,
+                    streamsJson = streamsJson,
+                    streamCount = count,
+                    maxHeight = maxHeight,
+                    audioOnly = audioOnly,
+                    childKeys = childKeysJson,
+                    resolvedAt = System.currentTimeMillis(),
+                    title = res.pageTitle?.takeIf { it.isNotBlank() },
+                    posterUrl = res.thumbnailUrl?.takeIf { it.isNotBlank() },
+                    durationMs = res.durationMs,
+                )
+                Log.i(COUNTER_TAG, "resolve.ok host=${entry.host}")
+            }
+
+            is RouteResult.EmptyFormatList -> {
+                if (!entry.drm) {
+                    capturedVideoDao.deleteById(entry.id)
+                } else {
+                    capturedVideoDao.updateResolution(
+                        id = entry.id,
+                        state = ResolveState.FAILED,
+                        streamsJson = null,
+                        streamCount = 0,
+                        maxHeight = 0,
+                        audioOnly = false,
+                        childKeys = null,
+                        resolvedAt = null,
+                        title = null,
+                        posterUrl = null,
+                        durationMs = null,
+                    )
+                }
+                Log.i(COUNTER_TAG, "resolve.failed host=${entry.host}")
+            }
+
+            else -> {
+                capturedVideoDao.updateResolution(
+                    id = entry.id,
+                    state = ResolveState.FAILED,
+                    streamsJson = null,
+                    streamCount = 0,
+                    maxHeight = 0,
+                    audioOnly = false,
+                    childKeys = null,
+                    resolvedAt = null,
+                    title = null,
+                    posterUrl = null,
+                    durationMs = null,
+                )
+                Log.i(COUNTER_TAG, "resolve.failed host=${entry.host}")
+            }
+        }
+    }
+
+    // ── Network Observer (§3.3) ───────────────────────────────────────
+
     fun classifyRequest(
         requestUrl: String,
         method: String,
@@ -66,7 +240,7 @@ class MediaDetector(
 
         val cleanPageGroup = cleanPageGroup(topFrameUrl)
 
-        // Rule 3: If current page is a NewPipe stream page, ensure single PAGE capture and ignore subrequests
+        // Rule 3: NewPipe stream page -> single PAGE entry, ignore subrequests
         if (isNewPipeStreamPage(cleanPageGroup)) {
             ensureNewPipePageCapture(cleanPageGroup)
             return
@@ -77,11 +251,16 @@ class MediaDetector(
             return
         }
 
-        val urlLower = requestUrl.lowercase()
-        val path = uri.path ?: ""
-        val pathLower = path.lowercase()
+        // Rule 5: Known child of a manifest already resolved in this browser session -> ignore
+        val requestKey = generateKey(requestUrl)
+        if (sessionChildKeys.contains(requestKey)) {
+            return
+        }
 
-        // Rule 5: .m3u8 or .mpd in full URL -> HLS or DASH capture
+        val urlLower = requestUrl.lowercase()
+        val pathLower = (uri.path ?: "").lowercase()
+
+        // Rule 6: .m3u8 or .mpd in full URL -> HLS or DASH entry
         if (urlLower.contains(".m3u8")) {
             recordCapture(requestUrl, CaptureKind.HLS, headers, cleanPageGroup, host)
             return
@@ -91,19 +270,19 @@ class MediaDetector(
             return
         }
 
-        // Rule 6: Path ends in video extensions -> FILE
+        // Rule 7: Path ends in video extensions -> FILE
         if (VIDEO_EXTENSIONS.any { pathLower.endsWith(it) }) {
             recordCapture(requestUrl, CaptureKind.FILE, headers, cleanPageGroup, host)
             return
         }
 
-        // Rule 7: Path ends in audio extensions -> AUDIO
+        // Rule 8: Path ends in audio extensions -> AUDIO
         if (AUDIO_EXTENSIONS.any { pathLower.endsWith(it) }) {
             recordCapture(requestUrl, CaptureKind.AUDIO, headers, cleanPageGroup, host)
             return
         }
 
-        // Rule 8: GET with Range: bytes=N- header and not non-media extension -> Probe
+        // Rule 9: GET with Range: bytes=N- and not non-media extension -> Probe (rule B2)
         if (method.equals("GET", ignoreCase = true) && headers.keys.any { it.equals("range", ignoreCase = true) }) {
             if (!NON_MEDIA_EXTENSIONS.any { pathLower.endsWith(it) }) {
                 scheduleProbe(requestUrl, headers, cleanPageGroup, host)
@@ -111,7 +290,7 @@ class MediaDetector(
         }
     }
 
-    // ── Page Observer Signals ─────────────────────────────────────────
+    // ── Page Observer Signals (§3.3) ──────────────────────────────────
 
     fun onContentTypeDetected(
         url: String,
@@ -129,10 +308,9 @@ class MediaDetector(
         val cleanPageGroup = cleanPageGroup(topFrameUrl)
         if (isNewPipeStreamPage(cleanPageGroup)) return
         if (host.endsWith(".googlevideo.com") || isSegmentUrl(url, uri.path ?: "")) return
+        if (sessionChildKeys.contains(generateKey(url))) return
 
         // 300 KB minimum size filter for FILE/AUDIO (rule B6)
-        if (contentLength in 1L..299_999L) return
-
         val ct = contentType.lowercase()
         val kind = when {
             ct.contains("application/vnd.apple.mpegurl") || ct.contains("application/x-mpegurl") -> CaptureKind.HLS
@@ -141,6 +319,8 @@ class MediaDetector(
             ct.startsWith("audio/") -> CaptureKind.AUDIO
             else -> return
         }
+
+        if ((kind == CaptureKind.FILE || kind == CaptureKind.AUDIO) && contentLength in 1L..299_999L) return
 
         recordCapture(
             url = url,
@@ -156,27 +336,41 @@ class MediaDetector(
         src: String,
         durationMs: Long,
         posterUrl: String,
+        mediaTitle: String,
         isAudio: Boolean,
         topFrameUrl: String
     ) {
         val cleanPageGroup = cleanPageGroup(topFrameUrl)
+        if (cleanPageGroup.isBlank()) return
         if (isNewPipeStreamPage(cleanPageGroup)) {
             ensureNewPipePageCapture(cleanPageGroup)
             return
         }
 
-        // If src is a valid direct link, classify it
         if (src.isNotEmpty() && (src.startsWith("http://") || src.startsWith("https://"))) {
             val uri = try { Uri.parse(src) } catch (_: Exception) { null }
             val host = uri?.host?.lowercase() ?: ""
-            if (host.isNotEmpty() && !detectPolicy.isIgnored(host) && !isSegmentUrl(src, uri?.path ?: "")) {
+            if (host.isNotEmpty() &&
+                !detectPolicy.isIgnored(host) &&
+                !isSegmentUrl(src, uri?.path ?: "") &&
+                !sessionChildKeys.contains(generateKey(src))
+            ) {
                 val kind = if (isAudio) CaptureKind.AUDIO else CaptureKind.FILE
-                recordCapture(src, kind, emptyMap(), cleanPageGroup, host, poster = posterUrl, duration = durationMs)
+                recordCapture(
+                    url = src,
+                    kind = kind,
+                    headers = emptyMap(),
+                    pageUrl = cleanPageGroup,
+                    host = host,
+                    poster = posterUrl.ifBlank { null },
+                    duration = durationMs.takeIf { it > 0 },
+                    mediaTitle = mediaTitle.ifBlank { null },
+                )
                 return
             }
         }
 
-        // If blob: or unknown, start 5-second countdown to fallback PAGE capture (§3.3)
+        // blob: or unknown -> 5-second countdown to fallback PAGE entry (§3.3)
         fallbackJobs[cleanPageGroup]?.cancel()
         fallbackJobs[cleanPageGroup] = scope.launch {
             delay(5000)
@@ -190,8 +384,9 @@ class MediaDetector(
                     headers = emptyMap(),
                     pageUrl = cleanPageGroup,
                     host = host,
-                    poster = posterUrl,
-                    duration = durationMs
+                    poster = posterUrl.ifBlank { null },
+                    duration = durationMs.takeIf { it > 0 },
+                    mediaTitle = mediaTitle.ifBlank { null },
                 )
             }
         }
@@ -200,31 +395,83 @@ class MediaDetector(
     fun onDrmRequested(topFrameUrl: String) {
         val cleanPageGroup = cleanPageGroup(topFrameUrl)
         scope.launch {
-            try {
-                capturedVideoDao.markDrm(cleanPageGroup)
-            } catch (_: Exception) {}
+            runCatching { capturedVideoDao.markDrm(cleanPageGroup) }
         }
     }
 
     fun onPageMetadata(title: String, posterUrl: String, topFrameUrl: String) {
         val cleanPageGroup = cleanPageGroup(topFrameUrl)
-        pageMetadata[cleanPageGroup] = Pair(title.ifBlank { null }, posterUrl.ifBlank { null })
+        if (cleanPageGroup.isBlank()) return
+        val cleanTitle = title.ifBlank { null }
+        val cleanPoster = posterUrl.ifBlank { null }
+        pageMetadata[cleanPageGroup] = Pair(cleanTitle, cleanPoster)
         scope.launch {
-            try {
-                val existing = capturedVideoDao.findByKey(cleanPageGroup)
-                if (existing != null) {
+            runCatching {
+                val entries = capturedVideoDao.findByPageUrl(cleanPageGroup)
+                entries.forEach { existing ->
+                    val needsTitle = existing.title.isNullOrBlank() || existing.title.startsWith("Video from ")
+                    val newTitle = if (needsTitle) cleanTitle ?: existing.title else existing.title
                     capturedVideoDao.update(
                         existing.copy(
-                            pageTitle = title.ifBlank { existing.pageTitle },
-                            posterUrl = posterUrl.ifBlank { existing.posterUrl }
+                            pageTitle = cleanTitle ?: existing.pageTitle,
+                            title = newTitle,
+                            posterUrl = existing.posterUrl ?: cleanPoster,
                         )
                     )
                 }
-            } catch (_: Exception) {}
+            }
         }
     }
 
-    // ── Probe execution (rule B2) ─────────────────────────────────────
+    /** Records a manually fetched page entry ("Fetch this page" from browser) into the session list (§4.9). */
+    fun recordFetchedPageEntry(pageUrl: String, fetchResult: FetchResult) {
+        val cleanPageGroup = cleanPageGroup(pageUrl)
+        if (cleanPageGroup.isBlank()) return
+        val uri = runCatching { Uri.parse(cleanPageGroup) }.getOrNull()
+        val host = uri?.host ?: "web"
+        val streamsJson = json.encodeToString(fetchResult.copy(headers = RequestHeaders()))
+        val maxMix = fetchResult.mixStreams.filter { !it.isSynthesized }.maxOfOrNull { it.effectiveResolutionPx } ?: 0
+        val maxVid = fetchResult.videoOnlyStreams.maxOfOrNull { it.effectiveResolutionPx } ?: 0
+        val maxH = maxOf(maxMix, maxVid)
+        val audioOnly = fetchResult.mixStreams.none { !it.isSynthesized } &&
+            fetchResult.videoOnlyStreams.isEmpty() &&
+            fetchResult.audioOnlyStreams.isNotEmpty()
+
+        scope.launch {
+            runCatching {
+                val existing = capturedVideoDao.findByKey(cleanPageGroup)
+                val now = System.currentTimeMillis()
+                val item = (existing ?: CapturedVideo(
+                    key = cleanPageGroup,
+                    sessionId = sessionId,
+                    pageUrl = cleanPageGroup,
+                    host = host,
+                    kind = CaptureKind.PAGE,
+                    url = cleanPageGroup,
+                )).copy(
+                    sessionId = sessionId,
+                    pageTitle = fetchResult.pageTitle ?: existing?.pageTitle,
+                    title = fetchResult.pageTitle ?: existing?.title ?: "Video from $host",
+                    posterUrl = fetchResult.thumbnailUrl ?: existing?.posterUrl,
+                    durationMs = fetchResult.durationMs ?: existing?.durationMs,
+                    resolveState = ResolveState.OK,
+                    streamCount = fetchResult.reportedStreamCount,
+                    maxHeight = maxH,
+                    audioOnly = audioOnly,
+                    streamsJson = streamsJson,
+                    resolvedAt = now,
+                    lastSeen = now,
+                )
+                if (existing != null) {
+                    capturedVideoDao.update(item)
+                } else {
+                    capturedVideoDao.insertIgnore(item)
+                }
+            }
+        }
+    }
+
+    // ── Probe execution (rule B2: GET with Range: bytes=0-0, 5s timeout, body discarded) ─
 
     private fun scheduleProbe(
         url: String,
@@ -233,16 +480,17 @@ class MediaDetector(
         host: String
     ) {
         val pageProbes = pageProbeCounts.computeIfAbsent(pageUrl) { AtomicInteger(0) }
-        if (pageProbes.get() >= 20) return // Max 20 per page group
-        if (activeProbes.get() >= 3) return // Max 3 concurrent globally
+        if (pageProbes.get() >= 20) return
+        if (activeProbes.get() >= 3) return
 
         activeProbes.incrementAndGet()
         pageProbes.incrementAndGet()
+        Log.i(COUNTER_TAG, "probe.run host=$host")
 
         scope.launch {
             try {
-                withTimeout<Unit>(5000) {
-                    val reqBuilder = Request.Builder().url(url).head()
+                withTimeout(5000) {
+                    val reqBuilder = Request.Builder().url(url).get()
                     headers.forEach { (k, v) ->
                         if (!k.equals("range", ignoreCase = true)) {
                             reqBuilder.header(k, v)
@@ -250,13 +498,11 @@ class MediaDetector(
                     }
                     reqBuilder.header("Range", "bytes=0-0")
 
-                    val response = httpClient.newCall(reqBuilder.build()).execute()
-                    response.use { resp ->
+                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                         val ct = resp.header("Content-Type")?.lowercase() ?: ""
-                        val clHeader = resp.header("Content-Length") ?: resp.header("Content-Range")
+                        val clHeader = resp.header("Content-Range") ?: resp.header("Content-Length")
                         val size = parseProbeSize(clHeader)
 
-                        // Discard if < 300 KB
                         if (size != null && size in 1L..299_999L) return@withTimeout
 
                         val kind = when {
@@ -271,6 +517,8 @@ class MediaDetector(
                         }
                     }
                 }
+            } catch (e: TimeoutCancellationException) {
+                Log.i(COUNTER_TAG, "probe.timeout host=$host")
             } catch (_: Exception) {
             } finally {
                 activeProbes.decrementAndGet()
@@ -291,7 +539,7 @@ class MediaDetector(
         }
     }
 
-    // ── Capture Recording & Dedup ─────────────────────────────────────
+    // ── Entry Recording & Dedup ───────────────────────────────────────
 
     private fun recordCapture(
         url: String,
@@ -301,16 +549,18 @@ class MediaDetector(
         host: String,
         poster: String? = null,
         duration: Long? = null,
-        sizeBytes: Long? = null
+        sizeBytes: Long? = null,
+        mediaTitle: String? = null,
     ) {
         val key = if (kind == CaptureKind.PAGE) pageUrl else generateKey(url)
+        if (kind != CaptureKind.PAGE && sessionChildKeys.contains(key)) return
+
         val meta = pageMetadata[pageUrl]
-        val resolvedTitle = meta?.first ?: "Video from $host"
+        val resolvedTitle = meta?.first ?: mediaTitle ?: "Video from $host"
         val resolvedPoster = poster ?: meta?.second
 
         scope.launch {
             try {
-                // If this is a real stream capture, cancel any fallback PAGE job and delete fallback PAGE cards
                 if (kind != CaptureKind.PAGE) {
                     fallbackJobs[pageUrl]?.cancel()
                     capturedVideoDao.deleteFallbackPages(pageUrl)
@@ -319,19 +569,28 @@ class MediaDetector(
                 val encHeaders = HeaderEncryption.encrypt(headers)
                 val item = CapturedVideo(
                     key = key,
+                    sessionId = sessionId,
                     pageUrl = pageUrl,
-                    pageTitle = resolvedTitle,
+                    pageTitle = meta?.first,
+                    title = resolvedTitle,
                     host = host,
                     kind = kind,
                     url = url,
                     headersEnc = encHeaders,
                     posterUrl = resolvedPoster,
                     durationMs = duration,
-                    sizeBytes = sizeBytes
+                    sizeBytes = sizeBytes,
+                    resolveState = ResolveState.PENDING,
                 )
 
-                capturedVideoDao.upsertCapture(item)
+                val (rowId, needsResolve) = capturedVideoDao.upsertEntry(item)
                 capturedVideoDao.trimPageGroup(pageUrl, 30)
+                if (needsResolve) {
+                    Log.i(COUNTER_TAG, "entries.created host=$host")
+                    enqueueResolution(rowId)
+                } else {
+                    Log.i(COUNTER_TAG, "entries.deduped host=$host")
+                }
             } catch (_: Exception) {}
         }
     }
@@ -347,24 +606,40 @@ class MediaDetector(
             try {
                 val item = CapturedVideo(
                     key = pageUrl,
+                    sessionId = sessionId,
                     pageUrl = pageUrl,
-                    pageTitle = title,
+                    pageTitle = meta?.first,
+                    title = title,
                     host = host,
                     kind = CaptureKind.PAGE,
                     url = pageUrl,
-                    headersEnc = null, // No headers passed for NewPipe stream pages (§3.5)
+                    headersEnc = null, // No headers for NewPipe stream pages (§3.5)
                     posterUrl = poster,
-                    durationMs = null,
-                    sizeBytes = null
+                    resolveState = ResolveState.PENDING,
                 )
-                capturedVideoDao.upsertCapture(item)
+                val (rowId, needsResolve) = capturedVideoDao.upsertEntry(item)
+                if (needsResolve) {
+                    Log.i(COUNTER_TAG, "entries.created host=$host")
+                    enqueueResolution(rowId)
+                } else {
+                    Log.i(COUNTER_TAG, "entries.deduped host=$host")
+                }
             } catch (_: Exception) {}
         }
+    }
+
+    fun destroy() {
+        resolveQueue.close()
+        fallbackJobs.values.forEach { it.cancel() }
+        fallbackJobs.clear()
+        scope.cancel()
     }
 
     // ── Helper Utilities ──────────────────────────────────────────────
 
     companion object {
+        private const val COUNTER_TAG = "VidGrabCounter"
+
         private val VIDEO_EXTENSIONS = listOf(".mp4", ".m4v", ".webm", ".mkv", ".mov", ".flv", ".3gp")
         private val AUDIO_EXTENSIONS = listOf(".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac")
         private val NON_MEDIA_EXTENSIONS = listOf(
@@ -403,6 +678,30 @@ class MediaDetector(
                     path.contains("/watch") || path.contains("/shorts/") || host == "youtu.be"
                 } else false
             }
+        }
+
+        /** §3.5 Handoff table: constructs exact router headers for a CapturedVideo entry. */
+        fun buildRouterHeaders(entry: CapturedVideo, forceBrowserCookies: Boolean = false): RequestHeaders {
+            if (!forceBrowserCookies && entry.kind == CaptureKind.PAGE && isNewPipeStreamPage(entry.url)) {
+                return RequestHeaders()
+            }
+            val decrypted = HeaderEncryption.decrypt(entry.headersEnc)
+            if (entry.kind == CaptureKind.PAGE) {
+                return RequestHeaders(
+                    referer = decrypted["Referer"] ?: entry.pageUrl,
+                    userAgent = decrypted["User-Agent"],
+                    cookie = decrypted["Cookie"],
+                )
+            }
+            return RequestHeaders(
+                origin = decrypted["Origin"],
+                referer = decrypted["Referer"],
+                userAgent = decrypted["User-Agent"],
+                cookie = decrypted["Cookie"],
+                custom = decrypted.filterKeys {
+                    it !in setOf("Origin", "Referer", "User-Agent", "Cookie")
+                }.map { CustomHeader(it.key, it.value) }
+            )
         }
 
         /**

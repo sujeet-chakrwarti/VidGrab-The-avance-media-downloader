@@ -1,748 +1,811 @@
 package com.videodownloader.app.ui.settings
 
-import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
-import android.widget.Toast
-import androidx.compose.animation.AnimatedVisibility
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshContainer
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.videodownloader.app.data.update.*
+import com.videodownloader.app.ui.components.GradientButton
 import com.videodownloader.app.ui.components.PillChip
-import com.videodownloader.app.util.SimpleViewModelFactory
-import com.videodownloader.app.util.currentApp
-import java.io.File
+import com.videodownloader.app.ui.theme.LocalActionGradient
+import com.videodownloader.app.ui.theme.LocalChipPalette
+import com.videodownloader.app.ui.theme.tabular
 import java.text.SimpleDateFormat
 import java.util.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UpdatesScreen(
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    viewModel: UpdatesViewModel = viewModel(),
 ) {
-    val app = currentApp()
     val context = LocalContext.current
-    val viewModel: UpdatesViewModel = viewModel(
-        factory = SimpleViewModelFactory { UpdatesViewModel(it) }.also { SimpleViewModelFactory.appRef = app }
-    )
-    val state by viewModel.uiState.collectAsState()
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+        configuration.screenWidthDp >= 600
+
+    val state by viewModel.state.collectAsState()
+    val activeDownloads by viewModel.activeDownloadsCount.collectAsState()
+
+    var notesTarget by remember { mutableStateOf<ComponentUiState?>(null) }
+    var showRestartConfirm by remember { mutableStateOf(false) }
+    var showInstallConfirm by remember { mutableStateOf(false) }
+    var showAllowInstallDialog by remember { mutableStateOf<Uri?>(null) }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.onUnknownSourcesReturned()
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.onEnterScreen()
+        viewModel.events.collect { event ->
+            when (event) {
+                is UpdateEvent.ShowSnackbar -> snackbarHostState.showSnackbar(event.message)
+                is UpdateEvent.RequestUnknownSourcesPermission -> {
+                    showAllowInstallDialog = event.packageUri
+                }
+            }
+        }
+    }
+
+    fun triggerRestart() {
+        if (activeDownloads > 0) {
+            showRestartConfirm = true
+        } else {
+            viewModel.restartAppNow()
+        }
+    }
+
+    fun triggerAppInstall() {
+        if (activeDownloads > 0) {
+            showInstallConfirm = true
+        } else {
+            viewModel.installAppUpdate()
+        }
+    }
+
+    val engineRows = state.components.filter { !it.component.isApp }
+    val appRows = state.components.filter { it.component.isApp }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = "Updates",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Back",
+                        tint = MaterialTheme.colorScheme.onSurface,
                     )
-                },
-                navigationIcon = {
-                    IconButton(
-                        onClick = onBack,
+                }
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = "Updates",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        },
+        bottomBar = {
+            if (state.summaryKind == SummaryKind.RESTART_NEEDED) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                ) {
+                    Box(
                         modifier = Modifier
-                            .padding(8.dp)
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
                     ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp),
+                        GradientButton(
+                            text = "Restart app",
+                            icon = Icons.Rounded.RestartAlt,
+                            onClick = ::triggerRestart,
+                            height = 50.dp,
                         )
                     }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                ),
-            )
+                }
+            }
         }
     ) { padding ->
-        LazyColumn(
+        val pullState = rememberPullToRefreshState()
+        if (pullState.isRefreshing) {
+            LaunchedEffect(true) {
+                viewModel.checkNow()
+            }
+        }
+        LaunchedEffect(state.summaryKind) {
+            if (state.summaryKind != SummaryKind.CHECKING && pullState.isRefreshing) {
+                pullState.endRefresh()
+            }
+        }
+
+        Box(
             modifier = Modifier
+                .fillMaxSize()
                 .padding(padding)
-                .fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .nestedScroll(pullState.nestedScrollConnection),
         ) {
-            // ── Header Action Banner ──────────────────────────────────────────
-            item {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                SummaryCard(
+                    state = state,
+                    onCheck = { viewModel.checkNow() },
+                    onUpdateAll = { viewModel.updateAll() },
+                    onRestart = ::triggerRestart,
+                )
+
+                if (isLandscape) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        Brush.linearGradient(
-                                            listOf(Color(0xFF6A4DFF), Color(0xFF2B6FE0))
-                                        )
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    Icons.Filled.SystemUpdate,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Engines & App Updates",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "Keep extractors fresh to bypass video platform restrictions and fix downloads.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-
-                        Button(
-                            onClick = { viewModel.checkAllUpdates() },
-                            enabled = !state.isCheckingAll,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(46.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF5B47FF),
-                                contentColor = Color.White
-                            )
-                        ) {
-                            if (state.isCheckingAll) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    strokeWidth = 2.dp,
-                                    color = Color.White
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text("Checking all updates...", fontWeight = FontWeight.SemiBold)
-                            } else {
-                                Icon(
-                                    Icons.Filled.Sync,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text("Check All Updates", fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-
-                        state.lastCheckedTimestamp?.let { ts ->
-                            val timeStr = remember(ts) {
-                                SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(ts))
-                            }
-                            Text(
-                                text = "Last checked at $timeStr",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.align(Alignment.CenterHorizontally)
+                            SectionHeader("Engines")
+                            ComponentsCard(
+                                rows = engineRows,
+                                onUpdate = { viewModel.updateComponent(it) },
+                                onCancel = { viewModel.cancelDownload(it) },
+                                onInstallApp = ::triggerAppInstall,
+                                onOpenNotes = { notesTarget = it },
                             )
                         }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SectionHeader("App")
+                            ComponentsCard(
+                                rows = appRows,
+                                onUpdate = { viewModel.updateComponent(it) },
+                                onCancel = { viewModel.cancelDownload(it) },
+                                onInstallApp = ::triggerAppInstall,
+                                onOpenNotes = { notesTarget = it },
+                            )
+                        }
+                    }
+                } else {
+                    SectionHeader("Engines")
+                    ComponentsCard(
+                        rows = engineRows,
+                        onUpdate = { viewModel.updateComponent(it) },
+                        onCancel = { viewModel.cancelDownload(it) },
+                        onInstallApp = ::triggerAppInstall,
+                        onOpenNotes = { notesTarget = it },
+                    )
+
+                    SectionHeader("App")
+                    ComponentsCard(
+                        rows = appRows,
+                        onUpdate = { viewModel.updateComponent(it) },
+                        onCancel = { viewModel.cancelDownload(it) },
+                        onInstallApp = ::triggerAppInstall,
+                        onOpenNotes = { notesTarget = it },
+                    )
+                }
+
+                // Footer note (Design §10)
+                Text(
+                    text = "Engine and app releases are verified with SHA-256 before staging or installation.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                )
+
+                Spacer(Modifier.height(16.dp))
+            }
+
+            if (pullState.isRefreshing || pullState.progress > 0f) {
+                PullToRefreshContainer(
+                    state = pullState,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
+            }
+        }
+    }
+
+    notesTarget?.let { target ->
+        ReleaseNotesSheet(
+            row = target,
+            onDismiss = { notesTarget = null },
+            onAction = {
+                notesTarget = null
+                when (target.stage) {
+                    RowStage.READY_TO_INSTALL -> triggerAppInstall()
+                    RowStage.UPDATE_AVAILABLE, RowStage.FAILED -> viewModel.updateComponent(target.component)
+                    else -> {}
+                }
+            },
+        )
+    }
+
+    if (showRestartConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRestartConfirm = false },
+            title = { Text("Restart now?", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Text(
+                    "Active downloads will pause and resume when VidGrab reopens.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRestartConfirm = false
+                        viewModel.restartAppNow()
+                    }
+                ) { Text("Restart") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRestartConfirm = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showInstallConfirm) {
+        AlertDialog(
+            onDismissRequest = { showInstallConfirm = false },
+            title = { Text("Install update?", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Text(
+                    "VidGrab will close to finish installing. Active downloads will pause and resume after reopening.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showInstallConfirm = false
+                        viewModel.installAppUpdate()
+                    }
+                ) { Text("Install") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showInstallConfirm = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    showAllowInstallDialog?.let { pkgUri ->
+        AlertDialog(
+            onDismissRequest = { showAllowInstallDialog = null },
+            title = { Text("Allow installing updates", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Text(
+                    "Allow VidGrab to install app updates in Android settings.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showAllowInstallDialog = null
+                        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, pkgUri)
+                        unknownSourcesLauncher.launch(intent)
+                    }
+                ) { Text("Open settings") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAllowInstallDialog = null }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.padding(horizontal = 4.dp),
+    )
+}
+
+@Composable
+private fun SummaryCard(
+    state: UpdatesUiState,
+    onCheck: () -> Unit,
+    onUpdateAll: () -> Unit,
+    onRestart: () -> Unit,
+) {
+    val chips = LocalChipPalette.current
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            when (state.summaryKind) {
+                SummaryKind.CHECKING -> {
+                    Box(modifier = Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
+                    }
+                }
+                SummaryKind.ALL_UP_TO_DATE -> {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(chips.successFill),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = chips.successText)
+                    }
+                }
+                SummaryKind.UPDATES_AVAILABLE -> {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(chips.primaryFill),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, tint = chips.primaryText)
+                    }
+                }
+                SummaryKind.RESTART_NEEDED -> {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(chips.warningFill),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = chips.warningText)
+                    }
+                }
+                SummaryKind.OFFLINE -> {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(chips.errorFill),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.WifiOff, contentDescription = null, tint = chips.errorText)
+                    }
+                }
+                SummaryKind.CHECK_FAILED -> {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(chips.warningFill),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = chips.warningText)
+                    }
+                }
+                SummaryKind.NOT_CHECKED -> {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.CloudSync, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
 
-            // ── Section 1: yt-dlp Engine ──────────────────────────────────────
-            item {
-                ComponentUpdateCard(
-                    item = state.ytDlp,
-                    icon = Icons.Filled.Terminal,
-                    accentColor = Color(0xFF5B47FF),
-                    onCheck = { viewModel.checkYtDlpUpdate() },
-                    onDownload = { viewModel.downloadYtDlpUpdate() },
-                    onRestartApp = { restartApp(context) },
-                    onInstallApk = null,
-                    onViewRelease = null,
+            Spacer(Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                val headline = when (state.summaryKind) {
+                    SummaryKind.NOT_CHECKED -> "Check for updates"
+                    SummaryKind.CHECKING -> "Checking for updates..."
+                    SummaryKind.ALL_UP_TO_DATE -> "Everything is up to date"
+                    SummaryKind.UPDATES_AVAILABLE -> if (state.availableCount == 1) "1 update available" else "${state.availableCount} updates available"
+                    SummaryKind.RESTART_NEEDED -> "Restart to finish updating"
+                    SummaryKind.OFFLINE -> "No internet connection"
+                    SummaryKind.CHECK_FAILED -> "Couldn't check right now"
+                }
+                val subline = when (state.summaryKind) {
+                    SummaryKind.NOT_CHECKED -> "Check engines and app releases"
+                    SummaryKind.CHECKING -> "Contacting release servers"
+                    SummaryKind.ALL_UP_TO_DATE,
+                    SummaryKind.UPDATES_AVAILABLE -> if (state.lastCheckedAtMillis > 0L) {
+                        "Last checked ${formatCheckedTime(state.lastCheckedAtMillis)}"
+                    } else ""
+                    SummaryKind.RESTART_NEEDED -> "${state.stagedCount} ready to apply on restart"
+                    SummaryKind.OFFLINE -> "Check your connection and try again"
+                    SummaryKind.CHECK_FAILED -> if (state.rateLimitResetEpochSec != null) {
+                        val mins = ((state.rateLimitResetEpochSec - (System.currentTimeMillis() / 1000L)) / 60L).coerceAtLeast(1)
+                        "GitHub rate limit · try in $mins min"
+                    } else "Try again shortly"
+                }
+                Text(
+                    text = headline,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
+                if (subline.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = subline,
+                        style = MaterialTheme.typography.bodyMedium.tabular(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
-            // ── Section 2: NewPipe Extractor ─────────────────────────────────
-            item {
-                ComponentUpdateCard(
-                    item = state.newPipe,
-                    icon = Icons.Filled.FlashOn,
-                    accentColor = Color(0xFFE65100),
-                    onCheck = { viewModel.checkNewPipeUpdate() },
-                    onDownload = {
-                        val ver = state.newPipe.latestVersion ?: "v0.27.1"
-                        viewModel.downloadNewPipeUpdate(ver)
-                    },
-                    onRestartApp = { restartApp(context) },
-                    onInstallApk = null,
-                    onViewRelease = (state.newPipe.status as? ComponentUpdateStatus.UpdateAvailable)?.releaseUrl?.let { url ->
-                        {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                            }
-                        }
-                    }
-                )
-            }
+            Spacer(Modifier.width(8.dp))
 
-            // ── Section 3: N_m3u8DL-RE ───────────────────────────────────────
-            item {
-                ComponentUpdateCard(
-                    item = state.nm3u8dlRe,
-                    icon = Icons.Filled.Layers,
-                    accentColor = Color(0xFF00897B),
-                    onCheck = { viewModel.checkNm3u8dlReUpdate() },
-                    onDownload = {
-                        val ver = state.nm3u8dlRe.latestVersion ?: "v0.6.0-beta"
-                        viewModel.downloadNm3u8dlReUpdate(ver)
-                    },
-                    onRestartApp = { restartApp(context) },
-                    onInstallApk = null,
-                    onViewRelease = (state.nm3u8dlRe.status as? ComponentUpdateStatus.UpdateAvailable)?.releaseUrl?.let { url ->
-                        {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                            }
-                        }
-                    }
-                )
-            }
-
-            // ── Section 4: VidGrab App ────────────────────────────────────────
-            item {
-                ComponentUpdateCard(
-                    item = state.app,
-                    icon = Icons.Filled.Android,
-                    accentColor = Color(0xFF1FB57A),
-                    onCheck = { viewModel.checkAppUpdate() },
-                    onDownload = {
-                        val ver = state.app.latestVersion ?: "v1.0.1"
-                        viewModel.downloadAppUpdate(ver)
-                    },
-                    onRestartApp = null,
-                    onInstallApk = { apkFile -> installApk(context, apkFile) },
-                    onViewRelease = null
-                )
+            when (state.summaryKind) {
+                SummaryKind.NOT_CHECKED -> {
+                    Button(
+                        onClick = onCheck,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) { Text("Check") }
+                }
+                SummaryKind.ALL_UP_TO_DATE -> {
+                    OutlinedButton(
+                        onClick = onCheck,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) { Text("Check") }
+                }
+                SummaryKind.UPDATES_AVAILABLE -> {
+                    Button(
+                        onClick = onUpdateAll,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) { Text(if (state.availableCount > 1) "Update all" else "Update") }
+                }
+                SummaryKind.RESTART_NEEDED -> {
+                    OutlinedButton(
+                        onClick = onRestart,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) { Text("Restart") }
+                }
+                SummaryKind.OFFLINE,
+                SummaryKind.CHECK_FAILED -> {
+                    OutlinedButton(
+                        onClick = onCheck,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) { Text("Retry") }
+                }
+                SummaryKind.CHECKING -> {}
             }
         }
     }
 }
 
 @Composable
-private fun ComponentUpdateCard(
-    item: ComponentUpdateItem,
-    icon: ImageVector,
-    accentColor: Color,
-    onCheck: () -> Unit,
-    onDownload: () -> Unit,
-    onRestartApp: (() -> Unit)?,
-    onInstallApk: ((File) -> Unit)?,
-    onViewRelease: (() -> Unit)? = null,
+private fun ComponentsCard(
+    rows: List<ComponentUiState>,
+    onUpdate: (ComponentId) -> Unit,
+    onCancel: (ComponentId) -> Unit,
+    onInstallApp: () -> Unit,
+    onOpenNotes: (ComponentUiState) -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
         modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+        Column {
+            rows.forEachIndexed { index, row ->
+                ComponentRow(
+                    row = row,
+                    onUpdate = { onUpdate(row.component) },
+                    onCancel = { onCancel(row.component) },
+                    onInstallApp = onInstallApp,
+                    onOpenNotes = {
+                        if (!row.candidate?.releaseNotes.isNullOrBlank()) {
+                            onOpenNotes(row)
+                        }
+                    },
+                )
+                if (index < rows.lastIndex) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        thickness = 1.dp,
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ComponentRow(
+    row: ComponentUiState,
+    onUpdate: () -> Unit,
+    onCancel: () -> Unit,
+    onInstallApp: () -> Unit,
+    onOpenNotes: () -> Unit,
+) {
+    val chips = LocalChipPalette.current
+    val hasNotes = !row.candidate?.releaseNotes.isNullOrBlank()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = hasNotes, onClick = onOpenNotes)
+            .padding(16.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Top Row: Icon + Name + Version Chip
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = row.component.displayName,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.height(2.dp))
+                val statusLine = when (row.stage) {
+                    RowStage.INSTALLED -> "Installed ${row.installedVersion}"
+                    RowStage.CHECKING -> "Checking..."
+                    RowStage.UP_TO_DATE -> "Latest ${row.installedVersion}"
+                    RowStage.UPDATE_AVAILABLE -> "${row.installedVersion} → ${row.candidate?.versionName ?: ""}"
+                    RowStage.DOWNLOADING -> {
+                        val dl = formatBytes(row.downloadedBytes)
+                        val tot = row.totalBytes?.let { " / ${formatBytes(it)}" }.orEmpty()
+                        "$dl$tot · ${row.progressPercent}%"
+                    }
+                    RowStage.PAUSED -> "Paused · ${row.progressPercent}%"
+                    RowStage.VERIFYING -> if (row.component.isApp) "Verifying package..." else "Verifying..."
+                    RowStage.BUNDLED_ONLY -> "This device restricts downloaded binaries"
+                    RowStage.STAGED -> "${row.stagedVersion ?: ""} ready to apply"
+                    RowStage.READY_TO_INSTALL -> "VidGrab ${row.candidate?.versionName ?: ""} ready"
+                    RowStage.INSTALLING -> "Installing..."
+                    RowStage.FAILED -> row.errorMessage ?: "Couldn't download"
+                }
+                Text(
+                    text = statusLine,
+                    style = MaterialTheme.typography.bodyMedium.tabular(),
+                    color = if (row.stage == RowStage.FAILED) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Spacer(Modifier.width(12.dp))
+
+            when (row.stage) {
+                RowStage.CHECKING, RowStage.INSTALLING -> {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                }
+                RowStage.UP_TO_DATE -> {
+                    PillChip(
+                        text = "Up to date",
+                        backgroundColor = chips.successFill,
+                        contentColor = chips.successText,
+                    )
+                }
+                RowStage.BUNDLED_ONLY -> {
+                    PillChip(
+                        text = "Bundled only",
+                        backgroundColor = chips.warningFill,
+                        contentColor = chips.warningText,
+                    )
+                }
+                RowStage.STAGED -> {
+                    PillChip(
+                        text = "Restart needed",
+                        backgroundColor = chips.warningFill,
+                        contentColor = chips.warningText,
+                    )
+                }
+                RowStage.UPDATE_AVAILABLE -> {
+                    FilledTonalButton(
+                        onClick = onUpdate,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) { Text("Update") }
+                }
+                RowStage.PAUSED -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FilledTonalButton(
+                            onClick = onUpdate,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) { Text("Resume") }
+                        IconButton(onClick = onCancel, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Cancel update")
+                        }
+                    }
+                }
+                RowStage.DOWNLOADING -> {
+                    IconButton(onClick = onCancel, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Cancel update")
+                    }
+                }
+                RowStage.READY_TO_INSTALL -> {
+                    Button(
+                        onClick = onInstallApp,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) { Text("Install") }
+                }
+                RowStage.FAILED -> {
+                    OutlinedButton(
+                        onClick = {
+                            if (row.component.isApp && row.errorMessage == "Install cancelled") onInstallApp()
+                            else onUpdate()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) { Text("Retry") }
+                }
+                RowStage.INSTALLED, RowStage.VERIFYING -> {}
+            }
+        }
+
+        if (row.stage == RowStage.DOWNLOADING || row.stage == RowStage.VERIFYING) {
+            Spacer(Modifier.height(10.dp))
+            if (row.stage == RowStage.VERIFYING) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                )
+            } else {
+                val fraction = (row.progressPercent / 100f).coerceIn(0f, 1f)
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(accentColor.copy(alpha = 0.12f)),
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
                 ) {
-                    Icon(
-                        icon,
-                        contentDescription = null,
-                        tint = accentColor,
-                        modifier = Modifier.size(22.dp)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fraction)
+                            .fillMaxHeight()
+                            .background(LocalActionGradient.current),
                     )
                 }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = item.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = item.subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                PillChip(
-                    text = item.currentVersion,
-                    backgroundColor = MaterialTheme.colorScheme.surfaceVariant,
-                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
+        }
+    }
+}
 
-            // Details description
-            item.details?.let { details ->
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReleaseNotesSheet(
+    row: ComponentUiState,
+    onDismiss: () -> Unit,
+    onAction: () -> Unit,
+) {
+    val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.6f).dp
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxHeight)
+                .padding(horizontal = 20.dp)
+                .navigationBarsPadding(),
+        ) {
+            Text(
+                text = "${row.component.displayName} ${row.candidate?.versionName.orEmpty()}",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+            ) {
                 Text(
-                    text = details,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
-                    lineHeight = 18.sp
+                    text = row.candidate?.releaseNotes?.ifBlank { "No changelog provided." } ?: "No changelog provided.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-
-            // Status Banner
-            when (val s = item.status) {
-                is ComponentUpdateStatus.Checking -> {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = "Checking upstream releases...",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                }
-
-                is ComponentUpdateStatus.Downloading -> {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = s.message,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                            if (s.progressPercent >= 0) {
-                                LinearProgressIndicator(
-                                    progress = { s.progressPercent / 100f },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(4.dp)
-                                        .clip(RoundedCornerShape(2.dp)),
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                is ComponentUpdateStatus.Downloaded -> {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFF1FB57A).copy(alpha = 0.15f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                Icons.Filled.CheckCircle,
-                                contentDescription = null,
-                                tint = Color(0xFF1FB57A),
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = s.message,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFF128757),
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-                }
-
-                is ComponentUpdateStatus.ReadyToInstall -> {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFF1FB57A).copy(alpha = 0.15f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                Icons.Filled.CheckCircle,
-                                contentDescription = null,
-                                tint = Color(0xFF1FB57A),
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = s.message,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFF128757),
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-                }
-
-                is ComponentUpdateStatus.UpToDate -> {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFF1FB57A).copy(alpha = 0.12f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                Icons.Filled.CheckCircle,
-                                contentDescription = null,
-                                tint = Color(0xFF1FB57A),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = s.message,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFF128757)
-                            )
-                        }
-                    }
-                }
-
-                is ComponentUpdateStatus.UpdateAvailable -> {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.4f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    Icons.Filled.NewReleases,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.tertiary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "Update available: ${s.latestVersion}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer
-                                )
-                            }
-                            s.notes?.let { notes ->
-                                Text(
-                                    text = notes,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                is ComponentUpdateStatus.Error -> {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                Icons.Filled.ErrorOutline,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = s.message,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onErrorContainer
-                            )
-                        }
-                    }
-                }
-
-                ComponentUpdateStatus.Idle,
-                is ComponentUpdateStatus.Updated -> Unit
-            }
-
-            // Action row
+            Spacer(Modifier.height(14.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (onViewRelease != null) {
-                    TextButton(
-                        onClick = onViewRelease,
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.OpenInNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("View Release")
-                    }
-                    Spacer(Modifier.width(8.dp))
-                }
-
-                // Dynamic buttons based on status:
-                when (val s = item.status) {
-                    is ComponentUpdateStatus.UpdateAvailable -> {
-                        // Show "Download" button
-                        Button(
-                            onClick = onDownload,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF5B47FF),
-                                contentColor = Color.White
-                            ),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-                        ) {
-                            Icon(
-                                Icons.Filled.Download,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Download",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    is ComponentUpdateStatus.Downloading -> {
-                        // Disabled downloading button
-                        OutlinedButton(
-                            onClick = {},
-                            enabled = false,
-                            shape = RoundedCornerShape(14.dp),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Downloading...",
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-                    }
-
-                    is ComponentUpdateStatus.Downloaded -> {
-                        // Show "Restart App to Apply Update" button for libraries/engines
-                        Button(
-                            onClick = { onRestartApp?.invoke() },
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF1FB57A),
-                                contentColor = Color.White
-                            ),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-                        ) {
-                            Icon(
-                                Icons.Filled.RestartAlt,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Restart App to Apply",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    is ComponentUpdateStatus.ReadyToInstall -> {
-                        // Show "Install" button for the App
-                        Button(
-                            onClick = { onInstallApk?.invoke(s.apkFile) },
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF1FB57A),
-                                contentColor = Color.White
-                            ),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-                        ) {
-                            Icon(
-                                Icons.Filled.InstallMobile,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Install",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    is ComponentUpdateStatus.Checking -> {
-                        OutlinedButton(
-                            onClick = {},
-                            enabled = false,
-                            shape = RoundedCornerShape(14.dp),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("Checking...")
-                        }
-                    }
-
-                    else -> {
-                        // Idle, UpToDate, or Error -> "Check Update"
-                        OutlinedButton(
-                            onClick = onCheck,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-                        ) {
-                            Icon(
-                                Icons.Filled.Refresh,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Check Update",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                ) { Text("Close") }
+                if (row.stage == RowStage.UPDATE_AVAILABLE || row.stage == RowStage.READY_TO_INSTALL) {
+                    Button(
+                        onClick = onAction,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp),
+                    ) { Text(if (row.stage == RowStage.READY_TO_INSTALL) "Install" else "Update") }
                 }
             }
+            Spacer(Modifier.height(16.dp))
         }
     }
 }
 
-private fun restartApp(context: Context) {
-    val pm = context.packageManager
-    val intent = pm.getLaunchIntentForPackage(context.packageName)?.apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-    }
-    if (intent != null) {
-        context.startActivity(intent)
-        Runtime.getRuntime().exit(0)
-    }
+private fun formatCheckedTime(millis: Long): String {
+    val now = Calendar.getInstance()
+    val then = Calendar.getInstance().apply { timeInMillis = millis }
+    val timeFormat = SimpleDateFormat("h:mm a", Locale.US)
+    val sameDay = now.get(Calendar.YEAR) == then.get(Calendar.YEAR) &&
+        now.get(Calendar.DAY_OF_YEAR) == then.get(Calendar.DAY_OF_YEAR)
+    if (sameDay) return "today, ${timeFormat.format(Date(millis))}"
+
+    now.add(Calendar.DAY_OF_YEAR, -1)
+    val yesterday = now.get(Calendar.YEAR) == then.get(Calendar.YEAR) &&
+        now.get(Calendar.DAY_OF_YEAR) == then.get(Calendar.DAY_OF_YEAR)
+    if (yesterday) return "yesterday, ${timeFormat.format(Date(millis))}"
+
+    val dateFormat = SimpleDateFormat("MMM d, h:mm a", Locale.US)
+    return dateFormat.format(Date(millis))
 }
 
-private fun installApk(context: Context, apkFile: File) {
-    try {
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile
-        )
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(intent)
-    } catch (e: Exception) {
-        Toast.makeText(context, "Could not open installer: ${e.message}", Toast.LENGTH_LONG).show()
-    }
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> "%.1f MB".format(Locale.US, bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> "%.0f KB".format(Locale.US, bytes / 1024.0)
+    else -> "$bytes B"
 }

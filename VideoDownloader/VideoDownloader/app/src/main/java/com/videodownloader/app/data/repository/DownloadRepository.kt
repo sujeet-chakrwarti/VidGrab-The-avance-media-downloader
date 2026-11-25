@@ -8,15 +8,25 @@ import com.videodownloader.app.data.model.RequestHeaders
 import com.videodownloader.app.data.model.StreamSelection
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 class DownloadRepository(private val dao: DownloadDao) {
 
+    private val json = Json { ignoreUnknownKeys = true }
+
     val allItems: Flow<List<DownloadItem>> = dao.observeAll().map { list -> list.map { it.toDomain() } }
 
-    suspend fun onAppStart() = dao.markStaleActiveAsPaused() // §7 resume-as-paused rule
+    suspend fun onAppStart() {
+        // Order matters: SAVING -> PAUSED 100% first, then ACTIVE/MERGING -> PAUSED
+        dao.markStaleSavingAsPaused()
+        dao.markStaleActiveAsPaused()
+    }
+
+    suspend fun findById(id: String): DownloadItem? = dao.findById(id)?.toDomain()
+
+    suspend fun getAllIds(): Set<String> = dao.getAllIds().toSet()
 
     suspend fun upsert(item: DownloadItem) = dao.upsert(item.toEntity())
 
@@ -28,22 +38,46 @@ class DownloadRepository(private val dao: DownloadDao) {
     suspend fun delete(id: String) = dao.delete(id)
 
     private fun DownloadItem.toEntity() = DownloadItemEntity(
-        id = id, title = title, thumbnailUrl = thumbnailUrl, sourceUrl = sourceUrl,
-        selectionJson = Json.encodeToString(selection),
-        headersJson = Json.encodeToString(headers),
-        status = status, progressPercent = progressPercent, speedBytesPerSec = speedBytesPerSec,
-        etaSeconds = etaSeconds, finalSizeBytes = finalSizeBytes, outputFilePath = outputFilePath,
-        outputContainer = outputContainer, retryCount = retryCount, errorMessage = errorMessage,
+        id = id,
+        title = title,
+        thumbnailUrl = thumbnailUrl,
+        sourceUrl = sourceUrl,
+        selectionJson = json.encodeToString(selection),
+        headersJson = json.encodeToString(headers),
+        status = status,
+        progressPercent = progressPercent,
+        speedBytesPerSec = speedBytesPerSec,
+        etaSeconds = etaSeconds,
+        finalSizeBytes = finalSizeBytes,
+        outputUri = outputUri,
+        displayName = displayName,
+        mimeType = mimeType,
+        outputContainer = outputContainer,
+        durationMs = durationMs,
+        retryCount = retryCount,
+        errorMessage = errorMessage,
         createdAtMillis = createdAtMillis,
     )
 
     private fun DownloadItemEntity.toDomain() = DownloadItem(
-        id = id, title = title, thumbnailUrl = thumbnailUrl, sourceUrl = sourceUrl,
-        selection = try { Json.decodeFromString(selectionJson) } catch (_: Exception) { StreamSelection() },
-        headers = try { Json.decodeFromString(headersJson) } catch (_: Exception) { RequestHeaders() },
-        status = status, progressPercent = progressPercent, speedBytesPerSec = speedBytesPerSec,
-        etaSeconds = etaSeconds, finalSizeBytes = finalSizeBytes, outputFilePath = outputFilePath,
-        outputContainer = outputContainer, retryCount = retryCount, errorMessage = errorMessage,
+        id = id,
+        title = title,
+        thumbnailUrl = thumbnailUrl,
+        sourceUrl = sourceUrl,
+        selection = runCatching { json.decodeFromString<StreamSelection>(selectionJson) }.getOrDefault(StreamSelection()),
+        headers = runCatching { json.decodeFromString<RequestHeaders>(headersJson) }.getOrDefault(RequestHeaders()),
+        status = status,
+        progressPercent = progressPercent,
+        speedBytesPerSec = speedBytesPerSec,
+        etaSeconds = etaSeconds,
+        finalSizeBytes = finalSizeBytes,
+        outputUri = outputUri,
+        displayName = displayName,
+        mimeType = mimeType,
+        outputContainer = outputContainer,
+        durationMs = durationMs,
+        retryCount = retryCount,
+        errorMessage = errorMessage,
         createdAtMillis = createdAtMillis,
     )
 }

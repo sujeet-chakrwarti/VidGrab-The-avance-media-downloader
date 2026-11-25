@@ -1,17 +1,24 @@
 package com.videodownloader.app.ui.downloadmanager
 
-import androidx.compose.animation.core.animateFloatAsState
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.res.Configuration
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,515 +27,693 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
-import com.videodownloader.app.R
 import com.videodownloader.app.data.model.DownloadItem
 import com.videodownloader.app.data.model.DownloadStatus
+import com.videodownloader.app.data.storage.StoragePublisher
 import com.videodownloader.app.ui.components.PillChip
 import com.videodownloader.app.ui.theme.LocalActionGradient
 import com.videodownloader.app.ui.theme.ThumbnailGradient
-import com.videodownloader.app.util.SimpleViewModelFactory
-import com.videodownloader.app.util.currentApp
-import java.io.File
+import com.videodownloader.app.ui.theme.tabular
+import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
-fun DownloadManagerScreen() {
-    val app = currentApp()
-    val viewModel: DownloadManagerViewModel = viewModel(
-        factory = SimpleViewModelFactory { DownloadManagerViewModel(it.downloadRepository, it) }.also { SimpleViewModelFactory.appRef = app }
-    )
-    val state by viewModel.uiState.collectAsState()
+fun DownloadManagerScreen(
+    onOpenHome: () -> Unit = {},
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    viewModel: DownloadManagerViewModel = viewModel(),
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+        configuration.screenWidthDp >= 600
 
-    // Calculate count badges for Active and Failed
-    val activeCount = remember(state.items) { state.items.count { it.status == DownloadStatus.ACTIVE || it.status == DownloadStatus.QUEUED } }
-    val failedCount = remember(state.items) { state.items.count { it.status == DownloadStatus.FAILED } }
+    val items by viewModel.visibleDownloads.collectAsState()
+    val allItems by viewModel.allDownloads.collectAsState()
+    val selectedFilter by viewModel.selectedFilter.collectAsState()
+    val activeCount by viewModel.activeCount.collectAsState()
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp)
-                .padding(top = 16.dp, bottom = 90.dp), // extra space for floating bottom bar
-        ) {
-            // ── Top Bar: "Downloads" ──
-            Text(
-                text = "Downloads",
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
+    var deleteConfirmTarget by remember { mutableStateOf<DownloadItem?>(null) }
 
-            Spacer(Modifier.height(16.dp))
+    val deletePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onMediaDeletePermissionResult(result.resultCode == Activity.RESULT_OK)
+    }
 
-            // ── Filter Chips (All, Active, Completed, Failed) ──
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ManagerFilterChip(
-                    label = "All",
-                    isSelected = state.filter == DownloadFilter.ALL,
-                    onClick = { viewModel.onFilterSelected(DownloadFilter.ALL) },
-                )
-                ManagerFilterChip(
-                    label = "Active",
-                    count = activeCount,
-                    isSelected = state.filter == DownloadFilter.ACTIVE,
-                    onClick = { viewModel.onFilterSelected(DownloadFilter.ACTIVE) },
-                )
-                ManagerFilterChip(
-                    label = "Completed",
-                    isSelected = state.filter == DownloadFilter.COMPLETED,
-                    onClick = { viewModel.onFilterSelected(DownloadFilter.COMPLETED) },
-                )
-                ManagerFilterChip(
-                    label = "Failed",
-                    count = failedCount,
-                    isErrorCount = true,
-                    isSelected = state.filter == DownloadFilter.FAILED,
-                    onClick = { viewModel.onFilterSelected(DownloadFilter.FAILED) },
-                )
-            }
-
-            Spacer(Modifier.height(16.dp))
-
-            // ── Downloads List / Empty state ──
-            if (state.items.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(
-                            modifier = Modifier
-                                .size(64.dp)
-                                .clip(CircleShape)
-                                .background(LocalActionGradient.current),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CloudDownload,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(32.dp),
-                            )
-                        }
-                        Spacer(Modifier.height(16.dp))
-                        val emptyTitle = if (state.filter == DownloadFilter.FAILED) "No failed downloads" else "No downloads yet"
-                        Text(
-                            text = emptyTitle,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
+    LaunchedEffect(Unit) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is DownloadManagerEvent.ShowSnackbar -> snackbarHostState.showSnackbar(event.message)
+                is DownloadManagerEvent.RequestMediaDeletePermission -> {
+                    runCatching {
+                        deletePermissionLauncher.launch(
+                            IntentSenderRequest.Builder(event.intentSender).build()
                         )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "Paste a link on Home to get started",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    items(state.items, key = { it.id }) { item ->
-                        DownloadCard(
-                            item = item,
-                            onPauseResume = { viewModel.onPauseResume(item) },
-                            onRetry = { viewModel.onRetry(item) },
-                            onCancelOrDelete = { viewModel.onCancelOrDelete(item) },
-                        )
+                    }.onFailure {
+                        viewModel.onMediaDeletePermissionResult(false)
                     }
                 }
             }
         }
     }
-}
 
-/**
- * Filter Chip matching Figma template EL-ca3947c9.
- */
-@Composable
-private fun ManagerFilterChip(
-    label: String,
-    isSelected: Boolean,
-    onClick: () -> Unit,
-    count: Int = 0,
-    isErrorCount: Boolean = false,
-) {
-    Surface(
+    fun openPublishedItem(item: DownloadItem) {
+        val uri = item.outputUri
+        if (uri.isNullOrBlank()) {
+            scope.launch { snackbarHostState.showSnackbar("File location unavailable") }
+            return
+        }
+        try {
+            context.startActivity(StoragePublisher.buildOpenIntent(uri, item.mimeType))
+        } catch (_: ActivityNotFoundException) {
+            scope.launch { snackbarHostState.showSnackbar("No app found to open this file") }
+        }
+    }
+
+    fun sharePublishedItem(item: DownloadItem) {
+        val uri = item.outputUri
+        if (uri.isNullOrBlank()) {
+            scope.launch { snackbarHostState.showSnackbar("File location unavailable") }
+            return
+        }
+        runCatching {
+            val intent = StoragePublisher.buildShareIntent(uri, item.mimeType, item.title)
+            context.startActivity(android.content.Intent.createChooser(intent, "Share ${item.title}"))
+        }
+    }
+
+    Column(
         modifier = Modifier
-            .height(40.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(20.dp),
-        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-        border = androidx.compose.foundation.BorderStroke(
-            1.dp,
-            if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-        ),
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
     ) {
+        // Top header
         Row(
-            modifier = Modifier.padding(horizontal = 16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
         ) {
             Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                text = "Downloads",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurface,
             )
-            if (count > 0) {
-                Spacer(Modifier.width(6.dp))
-                val badgeColor = if (isErrorCount) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                Box(
+        }
+
+        // Filter chip row (Design §8)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DownloadFilter.entries.forEach { filter ->
+                val isSelected = filter == selectedFilter
+                Surface(
                     modifier = Modifier
-                        .size(18.dp)
-                        .clip(CircleShape)
-                        .background(badgeColor),
-                    contentAlignment = Alignment.Center,
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(17.dp))
+                        .clickable { viewModel.selectFilter(filter) },
+                    shape = RoundedCornerShape(17.dp),
+                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                    border = if (isSelected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 ) {
-                    Text(
-                        text = if (count > 9) "9+" else count.toString(),
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = Color.White,
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = filter.label,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            ),
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (filter == DownloadFilter.ACTIVE && activeCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .height(18.dp)
+                                    .widthIn(min = 18.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
+                                    .padding(horizontal = 5.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = activeCount.toString(),
+                                    style = MaterialTheme.typography.labelSmall.tabular().copy(
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        if (items.isEmpty()) {
+            DownloadEmptyState(
+                hasAnyItems = allItems.isNotEmpty(),
+                filter = selectedFilter,
+                onExplore = onOpenHome,
+                onShowAll = { viewModel.selectFilter(DownloadFilter.ALL) },
+            )
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(if (isLandscape) 2 else 1),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 112.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                items(items, key = { it.id }) { item ->
+                    SwipeableDownloadCard(
+                        item = item,
+                        onTap = {
+                            when (item.status) {
+                                DownloadStatus.COMPLETED -> openPublishedItem(item)
+                                DownloadStatus.FAILED -> viewModel.retry(item)
+                                else -> {}
+                            }
+                        },
+                        onPause = { viewModel.pause(item) },
+                        onResume = { viewModel.resume(item) },
+                        onCancelOrDelete = { deleteConfirmTarget = item },
+                        onOpen = { openPublishedItem(item) },
+                        onShare = { sharePublishedItem(item) },
+                        onRetry = { viewModel.retry(item) },
                     )
                 }
             }
         }
     }
+
+    deleteConfirmTarget?.let { target ->
+        DeleteDownloadDialog(
+            item = target,
+            onDismiss = { deleteConfirmTarget = null },
+            onConfirm = { deleteFile ->
+                deleteConfirmTarget = null
+                viewModel.deleteItem(target, deleteFile)
+            },
+        )
+    }
 }
 
-/**
- * Download item card matching Figma template EL-c8b18ec4.
- */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DownloadCard(
+private fun SwipeableDownloadCard(
     item: DownloadItem,
-    onPauseResume: () -> Unit,
-    onRetry: () -> Unit,
+    onTap: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onCancelOrDelete: () -> Unit,
+    onOpen: () -> Unit,
+    onShare: () -> Unit,
+    onRetry: () -> Unit,
 ) {
-    var menuOpen by remember { mutableStateOf(false) }
-    val context = LocalContext.current
-    val gradient = LocalActionGradient.current
+    val canSwipeRight = item.status == DownloadStatus.ACTIVE || item.status == DownloadStatus.PAUSED
+    val dismissState = rememberSwipeToDismissBoxState(
+        confirmValueChange = { value ->
+            when (value) {
+                SwipeToDismissBoxValue.StartToEnd -> {
+                    if (item.status == DownloadStatus.ACTIVE) onPause()
+                    else if (item.status == DownloadStatus.PAUSED) onResume()
+                    false
+                }
+                SwipeToDismissBoxValue.EndToStart -> {
+                    onCancelOrDelete()
+                    false
+                }
+                SwipeToDismissBoxValue.Settled -> false
+            }
+        }
+    )
 
-    val isAudio = item.selection.audio.isNotEmpty() && item.selection.video == null && item.selection.mix == null
-    val typeContainer = item.outputContainer.uppercase().ifEmpty { if (isAudio) "M4A" else "MP4" }
+    SwipeToDismissBox(
+        state = dismissState,
+        enableDismissFromStartToEnd = canSwipeRight,
+        enableDismissFromEndToStart = true,
+        backgroundContent = {
+            val direction = dismissState.dismissDirection
+            val isStartToEnd = direction == SwipeToDismissBoxValue.StartToEnd
+            val bgColor = when (direction) {
+                SwipeToDismissBoxValue.StartToEnd -> MaterialTheme.colorScheme.primaryContainer
+                SwipeToDismissBoxValue.EndToStart -> MaterialTheme.colorScheme.errorContainer
+                SwipeToDismissBoxValue.Settled -> Color.Transparent
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(bgColor)
+                    .padding(horizontal = 20.dp),
+                contentAlignment = if (isStartToEnd) Alignment.CenterStart else Alignment.CenterEnd,
+            ) {
+                if (direction != SwipeToDismissBoxValue.Settled) {
+                    val icon = when {
+                        isStartToEnd && item.status == DownloadStatus.ACTIVE -> Icons.Rounded.Pause
+                        isStartToEnd -> Icons.Rounded.PlayArrow
+                        else -> Icons.Rounded.DeleteOutline
+                    }
+                    val tint = if (isStartToEnd) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    Icon(imageVector = icon, contentDescription = null, tint = tint)
+                }
+            }
+        },
+        content = {
+            DownloadRowCard(
+                item = item,
+                onTap = onTap,
+                onPause = onPause,
+                onResume = onResume,
+                onCancelOrDelete = onCancelOrDelete,
+                onOpen = onOpen,
+                onShare = onShare,
+                onRetry = onRetry,
+            )
+        },
+    )
+}
+
+@Composable
+private fun DownloadRowCard(
+    item: DownloadItem,
+    onTap: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancelOrDelete: () -> Unit,
+    onOpen: () -> Unit,
+    onShare: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
-            .clickable {
-                if (item.status == DownloadStatus.COMPLETED && item.outputFilePath != null) {
-                    val file = File(item.outputFilePath)
-                    if (file.exists()) {
-                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                        val ext = file.extension.lowercase()
-                        val mimeType = when (ext) {
-                            "m4a", "aac" -> "audio/mp4"
-                            "mp3" -> "audio/mpeg"
-                            "opus", "ogg" -> "audio/ogg"
-                            "wav" -> "audio/wav"
-                            "flac" -> "audio/flac"
-                            "webm" -> if (isAudio) "audio/webm" else "video/webm"
-                            else -> if (ext in listOf("mp4", "mkv", "avi", "mov", "3gp")) "video/*" else "*/*"
-                        }
-                        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-                            setDataAndType(uri, mimeType)
-                            flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                        }
-                        context.startActivity(intent)
-                    }
-                } else if (item.status == DownloadStatus.FAILED) {
-                    onRetry()
-                }
-            },
-        shape = RoundedCornerShape(20.dp),
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(
+                enabled = item.status == DownloadStatus.COMPLETED || item.status == DownloadStatus.FAILED,
+                onClick = onTap,
+            ),
+        shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+        Row(
+            modifier = Modifier.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // Left thumbnail: 80 x 56 dp
+            Box(
+                modifier = Modifier
+                    .width(80.dp)
+                    .height(56.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ThumbnailGradient),
+                contentAlignment = Alignment.Center,
             ) {
-                // Thumbnail 88x56 dp
-                Box(
-                    modifier = Modifier
-                        .size(width = 88.dp, height = 56.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(ThumbnailGradient),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (!item.thumbnailUrl.isNullOrEmpty()) {
-                        AsyncImage(
-                            model = item.thumbnailUrl,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                if (!item.thumbnailUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = item.thumbnailUrl,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    val isAudioOnly = item.mimeType?.startsWith("audio/") == true ||
+                        (item.selection.mix == null && item.selection.video == null && item.selection.audio.isNotEmpty())
+                    val icon = if (isAudioOnly) {
+                        Icons.Rounded.MusicNote
+                    } else {
+                        Icons.Rounded.Movie
                     }
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.85f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (isAudio) Icons.Rounded.MusicNote else Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(15.dp),
-                        )
-                    }
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(24.dp),
+                    )
                 }
 
-                Spacer(Modifier.width(12.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
+                val durationLabel = item.durationMs?.let(::formatDuration)
+                val badgeText = durationLabel ?: item.outputContainer.uppercase(Locale.US)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                ) {
                     Text(
-                        text = item.title,
-                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    PillChip(
-                        text = typeContainer,
-                        backgroundColor = MaterialTheme.colorScheme.surfaceVariant,
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                Spacer(Modifier.width(8.dp))
-
-                // Action button (40dp circle) or overflow
-                Box {
-                    IconButton(
-                        onClick = { menuOpen = true },
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MoreVert,
-                            contentDescription = "Actions",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-
-                    DropdownMenu(
-                        expanded = menuOpen,
-                        onDismissRequest = { menuOpen = false },
-                    ) {
-                        if (item.status == DownloadStatus.ACTIVE || item.status == DownloadStatus.PAUSED) {
-                            DropdownMenuItem(
-                                text = { Text(if (item.status == DownloadStatus.ACTIVE) "Pause" else "Resume") },
-                                onClick = { onPauseResume(); menuOpen = false },
-                            )
-                        }
-                        if (item.status == DownloadStatus.FAILED) {
-                            DropdownMenuItem(
-                                text = { Text("Retry") },
-                                onClick = { onRetry(); menuOpen = false },
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text("Cancel / Delete") },
-                            onClick = { onCancelOrDelete(); menuOpen = false },
-                        )
-                    }
-                }
-            }
-
-            // ── Progress Bar & Status Line ──
-            if (item.status == DownloadStatus.ACTIVE) {
-                Spacer(Modifier.height(10.dp))
-                // Progress bar (6dp height, gradient brush)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                ) {
-                    val progressFraction = (item.progressPercent.coerceIn(0, 100)) / 100f
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(fraction = progressFraction)
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(gradient)
-                    )
-                }
-            } else if (item.status == DownloadStatus.PAUSED) {
-                Spacer(Modifier.height(10.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                ) {
-                    val progressFraction = (item.progressPercent.coerceIn(0, 100)) / 100f
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(fraction = progressFraction)
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(MaterialTheme.colorScheme.outline)
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelSmall.tabular().copy(fontSize = 10.sp),
+                        color = Color.White,
                     )
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.width(12.dp))
 
-            // Status Line & Action
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
+            // Center details
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = getStatusText(item),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (item.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = item.displayName ?: item.title,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+
+                val statusText = when (item.status) {
+                    DownloadStatus.QUEUED -> "Queued"
+                    DownloadStatus.ACTIVE -> buildActiveStatusText(item)
+                    DownloadStatus.MERGING -> "Merging audio and video..."
+                    DownloadStatus.SAVING -> "Saving... ${item.progressPercent}%"
+                    DownloadStatus.PAUSED -> "Paused · ${item.progressPercent}%"
+                    DownloadStatus.COMPLETED -> {
+                        val sizeStr = item.finalSizeBytes?.let { formatBytes(it) }
+                        if (sizeStr != null) "Completed · $sizeStr" else "Completed"
+                    }
+                    DownloadStatus.FAILED -> item.errorMessage?.takeIf { it.isNotBlank() } ?: "Failed · Tap to retry"
+                }
+
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodyMedium.tabular(),
+                    color = if (item.status == DownloadStatus.FAILED) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
 
-                // Inline quick action button
-                when (item.status) {
-                    DownloadStatus.ACTIVE -> {
-                        IconButton(
-                            onClick = onPauseResume,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primaryContainer),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Pause,
-                                contentDescription = "Pause",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp),
+                if (item.isInActiveGroup()) {
+                    Spacer(Modifier.height(8.dp))
+                    DownloadProgressBar(item = item)
+                }
+            }
+
+            Spacer(Modifier.width(4.dp))
+
+            // Right overflow menu (48 dp tap target)
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "More options",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                ) {
+                    when (item.status) {
+                        DownloadStatus.ACTIVE -> {
+                            DropdownMenuItem(
+                                text = { Text("Pause") },
+                                onClick = { menuExpanded = false; onPause() },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Cancel") },
+                                onClick = { menuExpanded = false; onCancelOrDelete() },
+                            )
+                        }
+                        DownloadStatus.QUEUED,
+                        DownloadStatus.MERGING,
+                        DownloadStatus.SAVING -> {
+                            DropdownMenuItem(
+                                text = { Text("Cancel") },
+                                onClick = { menuExpanded = false; onCancelOrDelete() },
+                            )
+                        }
+                        DownloadStatus.PAUSED -> {
+                            DropdownMenuItem(
+                                text = { Text("Resume") },
+                                onClick = { menuExpanded = false; onResume() },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Cancel") },
+                                onClick = { menuExpanded = false; onCancelOrDelete() },
+                            )
+                        }
+                        DownloadStatus.COMPLETED -> {
+                            DropdownMenuItem(
+                                text = { Text("Open") },
+                                onClick = { menuExpanded = false; onOpen() },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Share") },
+                                onClick = { menuExpanded = false; onShare() },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Delete") },
+                                onClick = { menuExpanded = false; onCancelOrDelete() },
+                            )
+                        }
+                        DownloadStatus.FAILED -> {
+                            DropdownMenuItem(
+                                text = { Text("Retry") },
+                                onClick = { menuExpanded = false; onRetry() },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Delete") },
+                                onClick = { menuExpanded = false; onCancelOrDelete() },
                             )
                         }
                     }
-                    DownloadStatus.PAUSED -> {
-                        IconButton(
-                            onClick = onPauseResume,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primaryContainer),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PlayArrow,
-                                contentDescription = "Resume",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-                    DownloadStatus.FAILED -> {
-                        IconButton(
-                            onClick = onRetry,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.error.copy(alpha = 0.12f)),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Retry",
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-                    else -> {}
                 }
             }
         }
     }
 }
 
-private fun getStatusText(item: DownloadItem): String = when (item.status) {
-    DownloadStatus.ACTIVE -> {
-        val speedMb = "%.1f".format(java.util.Locale.US, item.speedBytesPerSec / 1024.0 / 1024.0)
-        val etaStr = item.etaSeconds?.let {
-            val mins = it / 60
-            val secs = it % 60
-            "%d:%02d".format(java.util.Locale.US, mins, secs)
-        } ?: "--:--"
-        val totalBytes = resolveEstimatedSize(item)
-        if (totalBytes > 0L) {
-            val downloadedBytes = (totalBytes * (item.progressPercent.coerceIn(0, 100))) / 100
-            "Downloading... ${item.progressPercent}% · ${formatDisplaySize(downloadedBytes)} / ${formatDisplaySize(totalBytes)} · $speedMb MB/s"
-        } else {
-            "Downloading... ${item.progressPercent}% · $speedMb MB/s · ETA $etaStr"
+@Composable
+private fun DownloadProgressBar(item: DownloadItem) {
+    val trackShape = RoundedCornerShape(2.dp)
+    when (item.status) {
+        DownloadStatus.MERGING,
+        DownloadStatus.QUEUED -> {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(trackShape),
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+            )
         }
-    }
-    DownloadStatus.COMPLETED -> {
-        val realSize = resolveRealSize(item)
-        if (realSize > 0L) {
-            "Completed · ${formatDisplaySize(realSize)}"
-        } else {
-            "Completed"
+        DownloadStatus.PAUSED -> {
+            val fraction = (item.progressPercent / 100f).coerceIn(0f, 1f)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(trackShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(fraction)
+                        .fillMaxHeight()
+                        .background(MaterialTheme.colorScheme.outline),
+                )
+            }
         }
-    }
-    DownloadStatus.FAILED -> "Failed · Tap to retry"
-    DownloadStatus.PAUSED -> {
-        val totalBytes = resolveEstimatedSize(item)
-        if (totalBytes > 0L) {
-            val downloadedBytes = (totalBytes * (item.progressPercent.coerceIn(0, 100))) / 100
-            "Paused · ${item.progressPercent}% · ${formatDisplaySize(downloadedBytes)} / ${formatDisplaySize(totalBytes)}"
-        } else {
-            "Paused · ${item.progressPercent}%"
+        DownloadStatus.ACTIVE,
+        DownloadStatus.SAVING -> {
+            val fraction = (item.progressPercent / 100f).coerceIn(0f, 1f)
+            val gradient = LocalActionGradient.current
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(trackShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(fraction)
+                        .fillMaxHeight()
+                        .background(gradient),
+                )
+            }
         }
+        else -> {}
     }
-    DownloadStatus.QUEUED -> "Queued"
 }
 
-private fun resolveRealSize(item: DownloadItem): Long {
-    if ((item.finalSizeBytes ?: 0L) > 0L) return item.finalSizeBytes!!
-    val path = item.outputFilePath
-    if (!path.isNullOrBlank()) {
-        val f = java.io.File(path)
-        if (f.exists() && f.length() > 0L) return f.length()
+@Composable
+private fun DownloadEmptyState(
+    hasAnyItems: Boolean,
+    filter: DownloadFilter,
+    onExplore: () -> Unit,
+    onShowAll: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 32.dp)
+            .padding(bottom = 96.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.CloudDownload,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.outline,
+            modifier = Modifier.size(64.dp),
+        )
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = if (hasAnyItems) "No ${filter.label.lowercase(Locale.US)} downloads" else "No downloads yet",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = if (hasAnyItems) {
+                "Items matching this filter will appear here."
+            } else {
+                "Paste a video link on Home or open the Browser to start saving."
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
+        Spacer(Modifier.height(16.dp))
+        OutlinedButton(
+            onClick = if (hasAnyItems) onShowAll else onExplore,
+            shape = RoundedCornerShape(14.dp),
+        ) {
+            Text(if (hasAnyItems) "Show all downloads" else "Go to Home")
+        }
     }
-    return resolveEstimatedSize(item)
 }
 
-private fun resolveEstimatedSize(item: DownloadItem): Long {
-    return item.selection.mix?.estimatedSizeBytes?.takeIf { it > 0 }
-        ?: item.selection.video?.estimatedSizeBytes?.takeIf { it > 0 }
-        ?: item.selection.audio.firstOrNull()?.estimatedSizeBytes?.takeIf { it > 0 }
-        ?: 0L
+@Composable
+private fun DeleteDownloadDialog(
+    item: DownloadItem,
+    onDismiss: () -> Unit,
+    onConfirm: (Boolean) -> Unit,
+) {
+    val isOngoing = item.isInActiveGroup() && item.status != DownloadStatus.PAUSED
+    var deleteFile by remember(item.id) { mutableStateOf(item.status == DownloadStatus.COMPLETED && !item.outputUri.isNullOrBlank()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = when {
+                    isOngoing -> "Cancel download?"
+                    item.status == DownloadStatus.COMPLETED -> "Delete this download?"
+                    else -> "Remove download?"
+                },
+                style = MaterialTheme.typography.titleMedium,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = item.displayName ?: item.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (item.status == DownloadStatus.COMPLETED && !item.outputUri.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { deleteFile = !deleteFile }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = deleteFile,
+                            onCheckedChange = { deleteFile = it },
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Also delete file from device",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(deleteFile) },
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) {
+                Text(if (isOngoing) "Cancel download" else "Remove")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Keep")
+            }
+        },
+    )
 }
 
-private fun formatDisplaySize(bytes: Long): String {
-    if (bytes <= 0L) return ""
-    return when {
-        bytes >= 1024L * 1024L * 1024L -> "%.2f GB".format(java.util.Locale.US, bytes / (1024.0 * 1024.0 * 1024.0))
-        bytes >= 1024L * 1024L -> "%.1f MB".format(java.util.Locale.US, bytes / (1024.0 * 1024.0))
-        bytes >= 1024L -> "%.1f KB".format(java.util.Locale.US, bytes / 1024.0)
-        else -> "$bytes B"
+private fun buildActiveStatusText(item: DownloadItem): String {
+    val speed = formatSpeed(item.speedBytesPerSec)
+    val eta = item.etaSeconds?.takeIf { it > 0 }?.let { " · ETA ${formatDuration(it * 1000L)}" }.orEmpty()
+    return "Downloading... ${item.progressPercent}% · $speed$eta"
+}
+
+private fun formatSpeed(bytesPerSec: Long): String {
+    if (bytesPerSec <= 0L) return "0.0 MB/s"
+    return if (bytesPerSec >= 1024L * 1024L) {
+        "%.1f MB/s".format(Locale.US, bytesPerSec / (1024.0 * 1024.0))
+    } else {
+        "%.0f KB/s".format(Locale.US, bytesPerSec / 1024.0)
     }
+}
+
+private fun formatDuration(durationMs: Long): String {
+    val totalSec = (durationMs / 1000L).coerceAtLeast(0L)
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val s = totalSec % 60
+    return if (h > 0) "%d:%02d:%02d".format(Locale.US, h, m, s) else "%d:%02d".format(Locale.US, m, s)
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L * 1024L -> "%.2f GB".format(Locale.US, bytes / (1024.0 * 1024.0 * 1024.0))
+    bytes >= 1024L * 1024L -> "%.1f MB".format(Locale.US, bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> "%.0f KB".format(Locale.US, bytes / 1024.0)
+    else -> "$bytes B"
 }

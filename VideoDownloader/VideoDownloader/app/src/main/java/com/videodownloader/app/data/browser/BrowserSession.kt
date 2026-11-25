@@ -5,17 +5,24 @@ import android.content.Context
 import android.content.MutableContextWrapper
 import android.os.Build
 import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
+import androidx.webkit.ServiceWorkerClientCompat
+import androidx.webkit.ServiceWorkerControllerCompat
+import androidx.webkit.WebViewFeature
+import java.util.UUID
 
 /**
- * Holds and manages the single WebView per browser session (§3.2, Rule B12).
+ * Holds and manages the single WebView and random [sessionId] per browser session (§3.2, §3.4, Rule B11, B12).
  * Created with a MutableContextWrapper so it survives rotation and navigation.
  */
 class BrowserSession(context: Context) {
 
+    val sessionId: String = UUID.randomUUID().toString()
     val contextWrapper = MutableContextWrapper(context)
-    val detector = MediaDetector(context)
+    val detector = MediaDetector(context, sessionId)
     val pageHook = PageObserverHook(context, detector)
 
     private var defaultMobileUserAgent: String = ""
@@ -70,6 +77,32 @@ class BrowserSession(context: Context) {
 
     init {
         pageHook.attach(webView) { currentUrl }
+
+        // §3.1: ServiceWorkerClient.shouldInterceptRequest observes service-worker fetches
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) {
+            runCatching {
+                ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(
+                    object : ServiceWorkerClientCompat() {
+                        override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                            val reqUrl = request.url?.toString() ?: return null
+                            val headers = BrowserWebViewClient.augmentHeaders(
+                                request = request,
+                                requestUrl = reqUrl,
+                                topUrl = currentUrl,
+                                userAgent = currentUserAgent,
+                            )
+                            detector.classifyRequest(
+                                requestUrl = reqUrl,
+                                method = request.method ?: "GET",
+                                headers = headers,
+                                topFrameUrl = currentUrl,
+                            )
+                            return null
+                        }
+                    }
+                )
+            }
+        }
     }
 
     fun updateContext(newContext: Context) {
@@ -108,6 +141,13 @@ class BrowserSession(context: Context) {
     }
 
     fun destroy() {
+        // Rule B11 & B15: Stop all probes, resolutions, listeners, and destroy WebView
+        detector.destroy()
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) {
+            runCatching {
+                ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(null)
+            }
+        }
         try {
             webView.stopLoading()
             webView.clearHistory()

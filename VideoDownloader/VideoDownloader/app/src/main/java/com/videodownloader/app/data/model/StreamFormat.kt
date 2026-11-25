@@ -7,7 +7,7 @@ import kotlinx.serialization.Serializable
 enum class StreamKind { MIX, VIDEO_ONLY, AUDIO_ONLY }
 
 /**
- * One selectable row in a Fetch Results block.
+ * One selectable row in a Fetch Results or Quick Download block.
  *
  * [isSynthesized] distinguishes a real server-provided combined stream from an
  * app-generated best-video+best-audio pairing (§4.3 "virtual mix" rule) — the label
@@ -24,6 +24,9 @@ data class StreamFormat(
     val isSynthesized: Boolean = false,
     val effectiveResolutionPx: Int = 0, // used to sort Mix block regardless of origin
     val languageTag: String? = null,   // for multi-audio-track rows
+    val languageLabel: String? = null, // human-readable language name
+    val isDefaultLanguage: Boolean = true,
+    val bitrateBps: Long = 0L,
     val directUrl: String,
     val isAdaptiveManifest: Boolean = false, // routes to N_m3u8DL-RE per §2.1
 )
@@ -48,12 +51,35 @@ data class FetchResult(
     val audioOnlyStreams: List<StreamFormat>,
     val subtitles: List<SubtitleTrack>,
     val headers: RequestHeaders,
+    val durationMs: Long? = null,
+    val rawStreamCount: Int? = null,
+    val childManifestUrls: List<String> = emptyList(),
+) {
+    /**
+     * Exact reported stream count (§2.1): Mix (real) + Video + Audio + Subtitles.
+     * App-synthesized virtual mix pairs are NOT counted.
+     */
+    val reportedStreamCount: Int
+        get() = rawStreamCount ?: (
+            mixStreams.count { !it.isSynthesized } +
+                videoOnlyStreams.size +
+                audioOnlyStreams.size +
+                subtitles.size
+            )
+}
+
+/** In-memory handoff from Quick Download -> Fetch Results with initial selection kept. */
+data class FetchHandoff(
+    val result: FetchResult,
+    val initialTab: String? = null, // "VIDEO" or "AUDIO"
+    val preselectedStreamId: String? = null,
+    val fromShare: Boolean = false,
 )
 
 @Serializable
 data class CustomHeader(val key: String, val value: String)
 
-/** Origin/Referer/UA/Cookie + arbitrary key-value pairs (§4.2, also captured by sniffing §3.1.4). */
+/** Origin/Referer/UA/Cookie + arbitrary key-value pairs (§4.2, also captured by sniffing §3.5). */
 @Serializable
 data class RequestHeaders(
     val origin: String? = null,
@@ -68,6 +94,14 @@ data class RequestHeaders(
         userAgent?.let { put("User-Agent", it) }
         cookie?.let { put("Cookie", it) }
         custom.forEach { put(it.key, it.value) }
+    }
+
+    fun hasAuthOrCookie(): Boolean {
+        if (!cookie.isNullOrBlank()) return true
+        return custom.any {
+            it.key.equals("Cookie", ignoreCase = true) ||
+                it.key.equals("Authorization", ignoreCase = true)
+        }
     }
 }
 
