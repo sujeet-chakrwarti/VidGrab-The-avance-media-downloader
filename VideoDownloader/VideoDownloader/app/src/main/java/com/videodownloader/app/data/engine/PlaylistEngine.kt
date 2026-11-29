@@ -10,6 +10,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -56,21 +57,42 @@ object PlaylistStreamCache {
 
 class PlaylistSessionState(
     val id: String = UUID.randomUUID().toString(),
-    val info: PlaylistInfo,
+    var info: PlaylistInfo,
     val headers: RequestHeaders = RequestHeaders(),
     var fromShare: Boolean = false,
+    var pendingUrl: String? = null,
 ) {
     var sheetIsAudioTab: Boolean = false
     var sheetVideoHeight: Int = 1080
     var sheetAudioKbps: Int = 128
 
+    var isResolvingPlaylist: Boolean = info.entries.isEmpty() && !pendingUrl.isNullOrBlank()
+    var checkError: RouteResult? = null
     var analysisCompleted: Boolean = false
     var isAnalyzing: Boolean = false
     var analyzedDone: Int = 0
-    val analyses = ConcurrentHashMap<String, PlaylistVideoAnalysis>().apply {
-        info.entries.forEach { entry ->
+    var currentAnalyzingTitle: String? = null
+    var videoRangeText: String = ""
+    val excludedEntryIds: MutableSet<String> = Collections.synchronizedSet(HashSet())
+
+    val analyses = ConcurrentHashMap<String, PlaylistVideoAnalysis>()
+
+    init {
+        populateEntries(info)
+    }
+
+    fun setInfoAndPopulate(newInfo: PlaylistInfo) {
+        info = newInfo
+        isResolvingPlaylist = false
+        checkError = null
+        populateEntries(newInfo)
+    }
+
+    private fun populateEntries(playlistInfo: PlaylistInfo) {
+        analyses.clear()
+        playlistInfo.entries.forEach { entry ->
             val cached = PlaylistStreamCache.get(entry.url)
-            this[entry.id] = if (cached != null) {
+            analyses[entry.id] = if (cached != null) {
                 PlaylistVideoAnalysis(entry, PlaylistVideoState.READY, cached)
             } else {
                 PlaylistVideoAnalysis(entry, PlaylistVideoState.PENDING)
@@ -78,15 +100,48 @@ class PlaylistSessionState(
         }
     }
 
+    fun isEntryIncluded(entryId: String): Boolean = entryId !in excludedEntryIds
+
     var selectedCommonQuality: PlaylistQualityChoice? = null
     var includeChapters: Boolean = false
     var includeThumbnail: Boolean = false
     val perVideoOverrides = ConcurrentHashMap<String, StreamSelection>()
+
+    companion object {
+        fun pending(
+            url: String,
+            headers: RequestHeaders = RequestHeaders(),
+            fromShare: Boolean = false,
+        ): PlaylistSessionState {
+            val host = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
+            val sourceName = when {
+                host.contains("youtube.com") || host.contains("youtu.be") -> "YouTube"
+                host.contains("soundcloud.com") -> "SoundCloud"
+                host.contains("vimeo.com") -> "Vimeo"
+                else -> host.removePrefix("www.").ifBlank { "Web" }
+            }
+            val placeholderInfo = PlaylistInfo(
+                playlistId = UUID.randomUUID().toString(),
+                title = "Loading playlist...",
+                sourceLabel = sourceName,
+                sourceUrl = url,
+                entries = emptyList(),
+                headers = headers,
+            )
+            return PlaylistSessionState(
+                info = placeholderInfo,
+                headers = headers,
+                fromShare = fromShare,
+                pendingUrl = url,
+            )
+        }
+    }
 }
 
 class PlaylistEngine(
     private val context: Context,
     private val ytDlpEngine: YtDlpEngine,
+    private val n3u8Engine: N3u8DlEngine,
 ) {
     companion object {
         private const val TAG = "PlaylistEngine"
@@ -299,18 +354,214 @@ class PlaylistEngine(
                         val famOk = targetFam == null || resolveAudioCodecFamily(s.codec, s.container) == targetFam
                         famOk && kbps > 0 && kotlin.math.abs(kbps - targetKbps) <= 12
                     }
-                    val best = candidates.minWithOrNull(
-                        compareBy<StreamFormat> { kotlin.math.abs(getAudioBitrateKbps(it) - targetKbps) }
-                            .thenByDescending { getAudioBitrateKbps(it) }
-                    ) ?: return null
-                    StreamSelection(audio = listOf(best))
+                    if (candidates.isNotEmpty()) {
+                        val best = candidates.minWithOrNull(
+                            compareBy<StreamFormat> { kotlin.math.abs(getAudioBitrateKbps(it) - targetKbps) }
+                                .thenByDescending { getAudioBitrateKbps(it) }
+                        )
+                        if (best != null) return StreamSelection(audio = listOf(best))
+                    }
+                    null
                 }
             }
         }
+
+        fun formatHeightLabel(height: Int): String = when {
+            height >= 4320 -> "8K"
+            height >= 2160 -> "4K"
+            height > 0 -> "${height}p"
+            else -> "Best"
+        }
+
+        /** Union of all available qualities across analyzed ready videos with counts ("17 of 23"). */
+        fun computePlaylistQualities(analyses: List<PlaylistVideoAnalysis>): PlaylistCommonQualities {
+            val ready = analyses.filter { it.state == PlaylistVideoState.READY && it.fetchResult != null }
+            val failedCount = analyses.count { it.state == PlaylistVideoState.FAILED }
+            if (ready.isEmpty()) {
+                return PlaylistCommonQualities(emptyList(), emptyList(), failedCount, 0)
+            }
+            val totalReady = ready.size
+
+            // Video union grouped by heightPx descending (with per-video count)
+            val heightCounts = mutableMapOf<Int, Int>()
+            ready.forEach { item ->
+                val res = item.fetchResult!!
+                val heightsInVideo = (res.mixStreams.filter { !it.isSynthesized } + res.videoOnlyStreams)
+                    .map { it.effectiveResolutionPx }
+                    .filter { it > 0 }
+                    .distinct()
+                heightsInVideo.forEach { h -> heightCounts[h] = (heightCounts[h] ?: 0) + 1 }
+            }
+            val videoChoices = heightCounts.keys.sortedDescending().map { h ->
+                PlaylistQualityChoice(
+                    kind = PlaylistQualityKind.VIDEO,
+                    heightPx = h,
+                    codecFamily = null,
+                    displayLabel = formatHeightLabel(h),
+                    containerLabel = "MP4 · H.264",
+                    availableCount = heightCounts[h] ?: 0,
+                    totalReadyCount = totalReady,
+                )
+            }
+
+            // Audio union grouped by normalized bitrate buckets (+/- 12 kbps)
+            val allAudioRates = ready.flatMap { item ->
+                item.fetchResult!!.audioOnlyStreams.map { getAudioBitrateKbps(it) }.filter { it > 0 }
+            }.sortedDescending()
+            val buckets = mutableListOf<Int>()
+            allAudioRates.forEach { k ->
+                if (buckets.none { kotlin.math.abs(it - k) <= 12 }) {
+                    buckets += k
+                }
+            }
+            val audioChoices = buckets.sortedDescending().map { targetK ->
+                val count = ready.count { item ->
+                    item.fetchResult!!.audioOnlyStreams.any { s ->
+                        val k = getAudioBitrateKbps(s)
+                        k > 0 && kotlin.math.abs(k - targetK) <= 12
+                    }
+                }
+                PlaylistQualityChoice(
+                    kind = PlaylistQualityKind.AUDIO,
+                    bitrateKbps = targetK,
+                    codecFamily = null,
+                    displayLabel = "$targetK kbps",
+                    containerLabel = "M4A · AAC",
+                    availableCount = count,
+                    totalReadyCount = totalReady,
+                )
+            }
+
+            return PlaylistCommonQualities(
+                videoQualities = videoChoices,
+                audioQualities = audioChoices,
+                failedCount = failedCount,
+                analyzedCount = totalReady,
+            )
+        }
+
+        /**
+         * Matches [choice] against [result], automatically falling back to the highest
+         * strictly-lower quality when the exact requested resolution/bitrate isn't available.
+         */
+        fun resolveEffectiveSelection(
+            choice: PlaylistQualityChoice,
+            result: FetchResult,
+            multiAudioEnabled: Boolean = false,
+        ): ResolvedEntryQuality {
+            val exact = matchQualityToStreams(choice, result, multiAudioEnabled)
+            if (exact != null) {
+                return ResolvedEntryQuality(
+                    selection = exact,
+                    matchedLabel = choice.displayLabel,
+                    isExactMatch = true,
+                    usedLowerFallback = false,
+                    requestedLabel = choice.displayLabel,
+                )
+            }
+
+            return when (choice.kind) {
+                PlaylistQualityKind.VIDEO -> {
+                    val heights = (result.mixStreams.filter { !it.isSynthesized } + result.videoOnlyStreams)
+                        .map { it.effectiveResolutionPx }
+                        .filter { it > 0 }
+                        .distinct()
+                    val fallbackHeight = heights.filter { it < choice.heightPx }.maxOrNull()
+                        ?: heights.minOrNull()
+                    if (fallbackHeight != null) {
+                        val fbChoice = choice.copy(
+                            heightPx = fallbackHeight,
+                            codecFamily = null,
+                            displayLabel = formatHeightLabel(fallbackHeight),
+                        )
+                        val fbSel = matchQualityToStreams(fbChoice, result, multiAudioEnabled)
+                        ResolvedEntryQuality(
+                            selection = fbSel,
+                            matchedLabel = formatHeightLabel(fallbackHeight),
+                            isExactMatch = false,
+                            usedLowerFallback = fbSel != null,
+                            requestedLabel = choice.displayLabel,
+                        )
+                    } else {
+                        ResolvedEntryQuality(null, "", isExactMatch = false, usedLowerFallback = false, requestedLabel = choice.displayLabel)
+                    }
+                }
+                PlaylistQualityKind.AUDIO -> {
+                    val rates = result.audioOnlyStreams.map { getAudioBitrateKbps(it) }.filter { it > 0 }.distinct()
+                    val fallbackRate = rates.filter { it < choice.bitrateKbps }.maxOrNull()
+                        ?: rates.minOrNull()
+                    if (fallbackRate != null) {
+                        val fbChoice = choice.copy(
+                            bitrateKbps = fallbackRate,
+                            codecFamily = null,
+                            displayLabel = "$fallbackRate kbps",
+                        )
+                        val fbSel = matchQualityToStreams(fbChoice, result, multiAudioEnabled)
+                        ResolvedEntryQuality(
+                            selection = fbSel,
+                            matchedLabel = "$fallbackRate kbps",
+                            isExactMatch = false,
+                            usedLowerFallback = fbSel != null,
+                            requestedLabel = choice.displayLabel,
+                        )
+                    } else {
+                        val firstAudio = result.audioOnlyStreams.firstOrNull()
+                        ResolvedEntryQuality(
+                            selection = firstAudio?.let { StreamSelection(audio = listOf(it)) },
+                            matchedLabel = firstAudio?.qualityLabel ?: "",
+                            isExactMatch = false,
+                            usedLowerFallback = firstAudio != null,
+                            requestedLabel = choice.displayLabel,
+                        )
+                    }
+                }
+            }
+        }
+
+        /** Parses 1-based range string like "1-5,9,12-16" into 0-based indices, or null when empty/no numbers. */
+        fun parseVideoRange(raw: String, totalCount: Int): Set<Int>? {
+            if (raw.isBlank() || totalCount <= 0) return null
+            val normalized = raw.replace('–', '-').replace('—', '-')
+            val result = mutableSetOf<Int>()
+            var parsedAnyToken = false
+            normalized.split(',', ';', ' ').forEach { token ->
+                val part = token.trim()
+                if (part.isEmpty()) return@forEach
+                if (part.contains('-')) {
+                    val sides = part.split('-')
+                    val startNum = sides.getOrNull(0)?.trim()?.toIntOrNull()
+                    val endRaw = sides.getOrNull(1)?.trim()
+                    val endNum = endRaw?.toIntOrNull()
+                    if (startNum != null && endNum != null) {
+                        parsedAnyToken = true
+                        val lo = minOf(startNum, endNum).coerceIn(1, totalCount)
+                        val hi = maxOf(startNum, endNum).coerceIn(1, totalCount)
+                        for (i in lo..hi) result += (i - 1)
+                    } else if (startNum != null && endRaw.isNullOrEmpty()) {
+                        parsedAnyToken = true
+                        if (startNum in 1..totalCount) result += (startNum - 1)
+                    }
+                } else {
+                    val idx = part.toIntOrNull()
+                    if (idx != null) {
+                        parsedAnyToken = true
+                        if (idx in 1..totalCount) result += (idx - 1)
+                    }
+                }
+            }
+            return if (parsedAnyToken) result else null
+        }
+
+        fun containsHlsOrDash(url: String): Boolean =
+            url.contains(".m3u8", ignoreCase = true) || url.contains(".mpd", ignoreCase = true)
+
+        private fun getAudioBitrateKbps(s: StreamFormat): Int =
+            com.videodownloader.app.data.engine.getAudioBitrateKbps(s)
     }
 
     /**
-     * Reads `--flat-playlist --playlist-end 501` via yt-dlp ONLY, then checks 1st playable entry (§2.5).
+     * Reads `--flat-playlist --playlist-end 501` via yt-dlp ONLY (ignoring NewPipe per playlist rule),
+     * routes HLS/DASH manifest URLs through N_m3u8DL-RE -> fallback yt-dlp, then checks 1st playable entry.
      */
     suspend fun checkPlaylist(
         url: String,
@@ -319,6 +570,33 @@ class PlaylistEngine(
         onRetry: ((attempt: Int, maxRetries: Int) -> Unit)? = null,
     ): PlaylistCheckResult = withContext(Dispatchers.IO) {
         try {
+            if (containsHlsOrDash(url)) {
+                val manifestProbe = extractEntryStreams(url, headers, maxRetries, onRetry)
+                if (manifestProbe is RouteResult.Fetched && hasAnyStreams(manifestProbe.result)) {
+                    PlaylistStreamCache.put(url, manifestProbe.result)
+                    val title = manifestProbe.result.pageTitle?.ifBlank { null } ?: "HLS Playlist"
+                    val entry = PlaylistEntry(
+                        id = "hls_0",
+                        title = title,
+                        url = url,
+                        thumbnailUrl = manifestProbe.result.thumbnailUrl,
+                        durationMs = manifestProbe.result.durationMs,
+                        playlistIndex = 0,
+                    )
+                    return@withContext PlaylistCheckResult.Ready(
+                        PlaylistInfo(
+                            playlistId = UUID.randomUUID().toString(),
+                            title = title,
+                            sourceLabel = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("HLS"),
+                            sourceUrl = url,
+                            entries = listOf(entry),
+                            firstThumbnailUrl = manifestProbe.result.thumbnailUrl,
+                            headers = headers,
+                        )
+                    )
+                }
+            }
+
             ytDlpEngine.ensureInitialized()
             val req = YoutubeDLRequest(url).apply {
                 addOption("-J")
@@ -396,9 +674,9 @@ class PlaylistEngine(
                 return@withContext PlaylistCheckResult.AllUnavailable
             }
 
-            // Check 1st playable video resolves >= 1 stream (yt-dlp only, retries per §2.1)
+            // Check 1st playable video resolves >= 1 stream (ignore NewPipe; if HLS -> N_m3u8DL-RE -> yt-dlp)
             val firstEntry = playable.first()
-            val firstFetch = extractSingleVideoYtDlpWithRetry(firstEntry.url, headers, maxRetries, onRetry)
+            val firstFetch = extractEntryStreams(firstEntry.url, headers, maxRetries, onRetry)
             if (firstFetch !is RouteResult.Fetched || !hasAnyStreams(firstFetch.result)) {
                 val mappedError = if (firstFetch is RouteResult.Fetched) RouteResult.EmptyFormatList else firstFetch
                 return@withContext PlaylistCheckResult.Failure(mappedError)
@@ -434,6 +712,41 @@ class PlaylistEngine(
             Log.e(TAG, "Playlist check failed: ${e.message}", e)
             PlaylistCheckResult.Failure(DownloadRouter.classifyErrorMessage(e.message ?: e.toString()))
         }
+    }
+
+    /**
+     * Playlist entry stream extraction: ignores NewPipe; if entry contains an HLS/DASH manifest
+     * URL (.m3u8 / .mpd), tries N_m3u8DL-RE first and falls back to yt-dlp if it fails.
+     */
+    suspend fun extractEntryStreams(
+        videoUrl: String,
+        headers: RequestHeaders,
+        maxRetries: Int = 1,
+        onRetry: ((Int, Int) -> Unit)? = null,
+    ): RouteResult {
+        if (containsHlsOrDash(videoUrl)) {
+            val n3Res = try {
+                withTimeout(ANALYSIS_TIMEOUT_MS) {
+                    n3u8Engine.probeManifest(videoUrl, headers)
+                }
+            } catch (e: Exception) {
+                DownloadRouter.classifyErrorMessage(e.message ?: "N_m3u8DL-RE probe failed")
+            }
+            if (n3Res is RouteResult.Fetched && hasAnyStreams(n3Res.result)) {
+                val raw = n3Res.result.reportedStreamCount
+                val synth = synthesizeMixStreams(
+                    n3Res.result.videoOnlyStreams,
+                    n3Res.result.audioOnlyStreams,
+                    n3Res.result.mixStreams,
+                )
+                return RouteResult.Fetched(n3Res.result.copy(mixStreams = synth, rawStreamCount = raw))
+            }
+            if (n3Res is RouteResult.PermanentError || n3Res is RouteResult.NoInternet) {
+                return n3Res
+            }
+            Log.w(TAG, "HLS/DASH playlist entry N_m3u8DL-RE failed -> falling back to yt-dlp for $videoUrl")
+        }
+        return extractSingleVideoYtDlpWithRetry(videoUrl, headers, maxRetries, onRetry)
     }
 
     suspend fun extractSingleVideoYtDlpWithRetry(
@@ -475,7 +788,7 @@ class PlaylistEngine(
     /** §2.5 Analyzes every playable video with concurrency=3, 30s timeout, 1 retry, 10-min cache. */
     suspend fun analyzePlaylist(
         session: PlaylistSessionState,
-        onProgress: (done: Int, total: Int) -> Unit,
+        onProgress: (done: Int, total: Int, currentTitle: String?) -> Unit,
     ) = coroutineScope {
         val semaphore = Semaphore(ANALYSIS_CONCURRENCY)
         val entries = session.info.entries
@@ -494,7 +807,7 @@ class PlaylistEngine(
                 doneCounter.incrementAndGet()
             }
         }
-        onProgress(doneCounter.get(), total)
+        onProgress(doneCounter.get(), total, entries.firstOrNull { session.analyses[it.id]?.state != PlaylistVideoState.READY }?.title)
 
         val jobs = entries.filter { entry ->
             session.analyses[entry.id]?.state != PlaylistVideoState.READY
@@ -502,10 +815,15 @@ class PlaylistEngine(
             async(Dispatchers.IO) {
                 semaphore.withPermit {
                     if (!isActive) return@withPermit
-                    val res = extractSingleVideoYtDlpWithRetry(entry.url, session.headers, maxRetries = 1)
+                    onProgress(doneCounter.get(), total, entry.title)
+                    val res = extractEntryStreams(entry.url, session.headers, maxRetries = 1)
                     if (res is RouteResult.Fetched && hasAnyStreams(res.result)) {
-                        PlaylistStreamCache.put(entry.url, res.result)
-                        session.analyses[entry.id] = PlaylistVideoAnalysis(entry, PlaylistVideoState.READY, res.result)
+                        val namedResult = res.result.copy(
+                            pageTitle = res.result.pageTitle?.ifBlank { null } ?: entry.title,
+                            thumbnailUrl = res.result.thumbnailUrl ?: entry.thumbnailUrl ?: session.info.firstThumbnailUrl,
+                        )
+                        PlaylistStreamCache.put(entry.url, namedResult)
+                        session.analyses[entry.id] = PlaylistVideoAnalysis(entry, PlaylistVideoState.READY, namedResult)
                     } else {
                         val errStr = when (res) {
                             is RouteResult.PermanentError -> res.rawMessage
@@ -514,7 +832,7 @@ class PlaylistEngine(
                         }
                         session.analyses[entry.id] = PlaylistVideoAnalysis(entry, PlaylistVideoState.FAILED, error = errStr)
                     }
-                    onProgress(doneCounter.incrementAndGet(), total)
+                    onProgress(doneCounter.incrementAndGet(), total, entry.title)
                 }
             }
         }

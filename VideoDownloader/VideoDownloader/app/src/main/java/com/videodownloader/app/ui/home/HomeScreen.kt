@@ -47,9 +47,6 @@ import com.videodownloader.app.data.engine.RouteResult
 import com.videodownloader.app.service.DownloadForegroundService
 import com.videodownloader.app.ui.components.AppHeaderIcon
 import com.videodownloader.app.ui.components.GradientButton
-import com.videodownloader.app.ui.playlist.PlaylistQueueHelper
-import com.videodownloader.app.ui.playlist.PlaylistSheet
-import com.videodownloader.app.ui.quickpopup.SheetOrigin
 import com.videodownloader.app.ui.theme.DarkRadialGlow
 import com.videodownloader.app.ui.theme.LightRadialGlow
 import com.videodownloader.app.ui.theme.LocalChipPalette
@@ -87,6 +84,12 @@ fun HomeScreen(
         animationSpec = tween(200),
         label = "chevron"
     )
+
+    LaunchedEffect(state.openPlaylistSessionId) {
+        val sessionId = state.openPlaylistSessionId ?: return@LaunchedEffect
+        viewModel.consumeOpenPlaylistSession()
+        onOpenPlaylistFetchResults(sessionId)
+    }
 
     // Design §3: shake 8 dp twice over 150 ms on invalid URL
     val shakeOffset = remember { Animatable(0f) }
@@ -467,56 +470,6 @@ fun HomeScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp),
-            )
-        }
-
-        if (state.playlistSheetOpen) {
-            val host = runCatching { Uri.parse(state.playlistUrl).host.orEmpty() }.getOrDefault("")
-            PlaylistSheet(
-                origin = SheetOrigin.HOME,
-                sourceUrl = state.playlistUrl,
-                sourceLabel = "from ${host.removePrefix("www.").ifBlank { "Web" }}",
-                isChecking = state.playlistIsChecking,
-                retryStatus = state.retryStatus,
-                checkResult = state.playlistCheckResult,
-                session = state.playlistSession,
-                onDownload = { session, choice ->
-                    viewModel.dismissPlaylistSheet()
-                    scope.launch {
-                        val items = PlaylistQueueHelper.buildDownloadItemsFromSheet(session, choice)
-                        PlaylistQueueHelper.enqueueItems(app, items)
-                        val svcIntent = Intent(app, DownloadForegroundService::class.java).apply {
-                            action = DownloadForegroundService.ACTION_START_QUEUE
-                        }
-                        runCatching { ContextCompat.startForegroundService(app, svcIntent) }
-                        runCatching {
-                            val flag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                HapticFeedbackConstants.CONFIRM
-                            } else {
-                                HapticFeedbackConstants.LONG_PRESS
-                            }
-                            view.performHapticFeedback(flag)
-                        }
-                        val res = snackbarHostState.showSnackbar(
-                            message = "${items.size} videos added to downloads",
-                            actionLabel = "View",
-                            duration = SnackbarDuration.Long,
-                        )
-                        if (res == SnackbarResult.ActionPerformed) {
-                            onNavigateToDownloads()
-                        }
-                    }
-                },
-                onMoreOptions = { session ->
-                    viewModel.dismissPlaylistSheet()
-                    onOpenPlaylistFetchResults(session.id)
-                },
-                onRetry = { viewModel.onFetch(onSuccess = onFetched) },
-                onCheckUpdates = {
-                    viewModel.dismissPlaylistSheet()
-                    onOpenUpdates()
-                },
-                onDismiss = { viewModel.dismissPlaylistSheet() },
             )
         }
     }

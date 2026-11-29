@@ -20,7 +20,13 @@ import java.io.InputStreamReader
 import java.io.StringReader
 import java.net.URI
 import java.util.concurrent.TimeUnit
-import java.util.regex.Pattern
+import kotlin.math.roundToInt
+
+internal data class N3u8CliProgress(
+    val percent: Int,
+    val speedBps: Long,
+    val etaSec: Long? = null,
+)
 
 /**
  * Wraps N_m3u8DL-RE's Bionic-linked binary (bundled in jniLibs or staged in engines/nm3u8dlre/current),
@@ -42,8 +48,80 @@ class N3u8DlEngine(private val appContext: Context) {
         .followRedirects(true)
         .build()
 
-    private val progressPattern: Pattern =
-        Pattern.compile("""(\d+\.?\d*)MB/(\d+\.?\d*)MB\s+(\d+\.?\d*)MBps""")
+    companion object {
+        private val ANSI_REGEX = Regex("""\u001B\[[0-9;?]*[A-Za-z]""")
+        private val PCT_REGEX = Regex("""(\d{1,3}(?:\.\d+)?)\s*%""")
+        private val SIZE_RATIO_REGEX = Regex("""(?i)(\d+(?:\.\d+)?)\s*(K|M|G)?B\s*/\s*(\d+(?:\.\d+)?)\s*(K|M|G)?B""")
+        private val SEG_RATIO_REGEX = Regex("""\b(\d+)\s*/\s*(\d+)\b""")
+        private val SPEED_REGEX = Regex("""(?i)(\d+(?:\.\d+)?)\s*(K|M|G)?B(?:/s|ps)\b""")
+        private val ETA_HMS_REGEX = Regex("""\b(\d{1,2}):(\d{2}):(\d{2})\b""")
+        private val ETA_MS_REGEX = Regex("""(?<!:)\b(\d{1,2}):(\d{2})\b(?!:)""")
+
+        private fun unitScale(prefix: String?): Double = when (prefix?.uppercase()) {
+            "K" -> 1024.0
+            "M" -> 1024.0 * 1024.0
+            "G" -> 1024.0 * 1024.0 * 1024.0
+            else -> 1.0
+        }
+
+        internal fun parseCliProgressLine(rawLine: String): N3u8CliProgress? {
+            val clean = rawLine.replace(ANSI_REGEX, " ").trim()
+            if (clean.isEmpty()) return null
+            val hasMediaMarker = clean.contains('%') ||
+                SPEED_REGEX.containsMatchIn(clean) ||
+                SIZE_RATIO_REGEX.containsMatchIn(clean)
+            if (!hasMediaMarker) return null
+
+            var percent: Int? = PCT_REGEX.find(clean)?.groupValues?.get(1)?.toDoubleOrNull()
+                ?.roundToInt()?.coerceIn(0, 100)
+
+            if (percent == null) {
+                SIZE_RATIO_REGEX.find(clean)?.let { m ->
+                    val done = (m.groupValues[1].toDoubleOrNull() ?: 0.0) * unitScale(m.groupValues[2])
+                    val total = (m.groupValues[3].toDoubleOrNull() ?: 0.0) * unitScale(m.groupValues[4])
+                    if (total > 0.0) {
+                        percent = ((done * 100.0) / total).roundToInt().coerceIn(0, 100)
+                    }
+                }
+            }
+
+            if (percent == null && (clean.contains("Vid", true) || clean.contains("Aud", true) || clean.contains('/'))) {
+                val segMatches = SEG_RATIO_REGEX.findAll(clean).toList()
+                val segMatch = segMatches.lastOrNull()
+                if (segMatch != null) {
+                    val done = segMatch.groupValues[1].toLongOrNull() ?: 0L
+                    val total = segMatch.groupValues[2].toLongOrNull() ?: 0L
+                    if (total in 1L..100_000L && done <= total) {
+                        percent = ((done * 100L) / total).toInt().coerceIn(0, 100)
+                    }
+                }
+            }
+
+            val finalPct = percent ?: return null
+            val speedBps = SPEED_REGEX.find(clean)?.let { m ->
+                val value = m.groupValues[1].toDoubleOrNull() ?: 0.0
+                (value * unitScale(m.groupValues[2])).toLong()
+            } ?: 0L
+
+            val tailForEta = if (clean.contains('%')) {
+                clean.substringAfterLast('%')
+            } else {
+                clean.replace(Regex("""\b\d{2}:\d{2}:\d{2}\.\d+\b"""), " ")
+            }
+            val etaSec = ETA_HMS_REGEX.findAll(tailForEta).lastOrNull()?.let { m ->
+                val h = m.groupValues[1].toLongOrNull() ?: 0L
+                val min = m.groupValues[2].toLongOrNull() ?: 0L
+                val s = m.groupValues[3].toLongOrNull() ?: 0L
+                h * 3600L + min * 60L + s
+            } ?: ETA_MS_REGEX.findAll(tailForEta).lastOrNull()?.let { m ->
+                val min = m.groupValues[1].toLongOrNull() ?: 0L
+                val s = m.groupValues[2].toLongOrNull() ?: 0L
+                min * 60L + s
+            }
+
+            return N3u8CliProgress(percent = finalPct, speedBps = speedBps, etaSec = etaSec)
+        }
+    }
 
     /** Resolves active binary path and whether /system/bin/linker64 wrapper is required (§8.1 exec probe). */
     fun resolveExecutable(): Pair<String, Boolean> {
@@ -77,25 +155,33 @@ class N3u8DlEngine(private val appContext: Context) {
         if (parsedManifest?.error is RouteResult.PermanentError) {
             return@withContext parsedManifest.error
         }
+        val directRes = parsedManifest?.result
+        if (directRes != null && (directRes.mixStreams.isNotEmpty() || directRes.videoOnlyStreams.isNotEmpty() || directRes.audioOnlyStreams.isNotEmpty())) {
+            return@withContext RouteResult.Fetched(directRes)
+        }
 
-        // Try native binary first
-        val binaryResult = runCatching {
-            val args = mutableListOf(
-                url,
-                "--auto-select",
-                "--skip-download",
-                "--no-log",
-                "--ffmpeg-binary-path", bundledFfmpegPath,
-            )
-            headers.toHeaderMap().forEach { (k, v) -> args += listOf("-H", "$k: $v") }
-            val pb = ProcessBuilder(buildCommand(args, binPath, useLinker))
-                .directory(appContext.cacheDir)
-                .redirectErrorStream(true)
-            FfmpegRemuxer.configureFfmpegEnv(appContext, pb)
-            val process = pb.start()
-            val output = process.inputStream.bufferedReader().readText()
-            val exitCode = process.waitFor()
-            exitCode to output
+        // Try native binary only when available and not blocked by binfmt_misc ARM translation
+        val binaryResult = if (File(binPath).exists() && !FfmpegRemuxer.isRunningTranslatedArm(appContext)) {
+            runCatching {
+                val args = mutableListOf(
+                    url,
+                    "--auto-select",
+                    "--skip-download",
+                    "--no-log",
+                    "--ffmpeg-binary-path", bundledFfmpegPath,
+                )
+                headers.toHeaderMap().forEach { (k, v) -> args += listOf("-H", "$k: $v") }
+                val pb = ProcessBuilder(buildCommand(args, binPath, useLinker))
+                    .directory(appContext.cacheDir)
+                    .redirectErrorStream(true)
+                FfmpegRemuxer.configureFfmpegEnv(appContext, pb)
+                val process = pb.start()
+                val output = process.inputStream.bufferedReader().readText()
+                val exitCode = process.waitFor()
+                exitCode to output
+            }
+        } else {
+            Result.failure(IllegalStateException("Native N_m3u8DL-RE binary unavailable for current ABI"))
         }
 
         if (binaryResult.isSuccess) {
@@ -280,7 +366,7 @@ class N3u8DlEngine(private val appContext: Context) {
                         languageLabel = name,
                         isDefaultLanguage = isDefault || audioOnly.isEmpty(),
                         bitrateBps = 128_000L,
-                        directUrl = rootUrl,
+                        directUrl = absUri,
                         isAdaptiveManifest = true,
                     )
                 } else if (type.equals("SUBTITLES", true) && absUri != null) {
@@ -516,6 +602,9 @@ class N3u8DlEngine(private val appContext: Context) {
         try {
             val outDirFile = File(outputDir).apply { mkdirs() }
             val (binPath, useLinker) = resolveExecutable()
+            if (!File(binPath).exists() || FfmpegRemuxer.isRunningTranslatedArm(appContext)) {
+                return@withContext downloadManifestKotlin(stream, safeSaveName, headers, outputDir, onProgress)
+            }
             val args = mutableListOf(
                 stream.directUrl,
                 "--thread-count", threadCount.coerceIn(1, 32).toString(),
@@ -523,6 +612,8 @@ class N3u8DlEngine(private val appContext: Context) {
                 "--save-name", safeSaveName,
                 "--tmp-dir", outputDir,
                 "--no-log",
+                "--force-ansi-console",
+                "--no-ansi-color",
                 "--ffmpeg-binary-path", bundledFfmpegPath,
                 "--auto-select",
             )
@@ -536,16 +627,33 @@ class N3u8DlEngine(private val appContext: Context) {
                 .redirectErrorStream(true)
             FfmpegRemuxer.configureFfmpegEnv(appContext, pb)
             val process = pb.start()
-            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    val matcher = progressPattern.matcher(line ?: "")
-                    if (matcher.find()) {
-                        val done = matcher.group(1)?.toFloatOrNull() ?: 0f
-                        val total = matcher.group(2)?.toFloatOrNull() ?: 1f
-                        val speedMBps = matcher.group(3)?.toFloatOrNull() ?: 0f
-                        val percent = ((done / total) * 100).toInt().coerceIn(0, 100)
-                        onProgress(percent, (speedMBps * 1024 * 1024).toLong(), null)
+            onProgress(0, 0L, null)
+            InputStreamReader(process.inputStream).use { reader ->
+                val sb = StringBuilder()
+                var lastReportedPct = -1
+                var lastReportMs = 0L
+                while (true) {
+                    val ch = reader.read()
+                    if (ch == -1) break
+                    if (ch == '\r'.code || ch == '\n'.code) {
+                        if (sb.isNotEmpty()) {
+                            parseCliProgressLine(sb.toString())?.let { parsed ->
+                                val now = System.currentTimeMillis()
+                                if (parsed.percent != lastReportedPct || now - lastReportMs >= 250L) {
+                                    lastReportedPct = parsed.percent
+                                    lastReportMs = now
+                                    onProgress(parsed.percent, parsed.speedBps, parsed.etaSec)
+                                }
+                            }
+                            sb.setLength(0)
+                        }
+                    } else if (sb.length < 512) {
+                        sb.append(ch.toChar())
+                    }
+                }
+                if (sb.isNotEmpty()) {
+                    parseCliProgressLine(sb.toString())?.let { parsed ->
+                        onProgress(parsed.percent, parsed.speedBps, parsed.etaSec)
                     }
                 }
             }
@@ -609,6 +717,7 @@ class N3u8DlEngine(private val appContext: Context) {
                 downloadSingleHttpFileResumable(stream.directUrl, headers, dest, onProgress)
             }
         } catch (e: Exception) {
+            Log.e("N3u8DlEngine", "Kotlin manifest download failed for ${stream.directUrl}", e)
             EngineDownloadResult.Failure(e.message ?: e.toString())
         }
     }
@@ -909,6 +1018,7 @@ class N3u8DlEngine(private val appContext: Context) {
                 onProgress = onProgress,
             )
         } catch (e: Exception) {
+            Log.e("N3u8DlEngine", "Kotlin manifest download failed for ${stream.directUrl}", e)
             EngineDownloadResult.Failure(e.message ?: e.toString())
         }
     }
@@ -924,6 +1034,8 @@ class N3u8DlEngine(private val appContext: Context) {
         val startTime = System.currentTimeMillis()
         var sessionBytes = 0L
         val segFiles = ArrayList<File>(urls.size)
+        var lastEmitMs = 0L
+        onProgress(0, 0L, null)
 
         urls.forEachIndexed { idx, segUrl ->
             if (Thread.currentThread().isInterrupted) throw InterruptedException("Cancelled")
@@ -939,14 +1051,36 @@ class N3u8DlEngine(private val appContext: Context) {
                         val msg = if (resp.code == 403) "HTTP 403: Forbidden" else if (resp.code == 410) "HTTP 410: Gone" else "Segment HTTP ${resp.code}"
                         return EngineDownloadResult.Failure(msg)
                     }
-                    val streamBody = resp.body?.byteStream() ?: return EngineDownloadResult.Failure("Empty segment body")
+                    val body = resp.body ?: return EngineDownloadResult.Failure("Empty segment body")
+                    val segTotal = body.contentLength()
+                    var segDownloaded = 0L
                     tmpSeg.outputStream().use { out ->
-                        streamBody.copyTo(out)
+                        body.byteStream().use { inp ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                if (Thread.currentThread().isInterrupted) throw InterruptedException("Cancelled")
+                                val n = inp.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                segDownloaded += n
+                                sessionBytes += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= 200L) {
+                                    lastEmitMs = now
+                                    val elapsedSec = ((now - startTime) / 1000.0).coerceAtLeast(0.1)
+                                    val speedBps = (sessionBytes / elapsedSec).toLong()
+                                    val segFrac = if (segTotal > 0) (segDownloaded.toDouble() / segTotal).coerceIn(0.0, 0.99) else 0.5
+                                    val exactProgress = (idx + segFrac) / urls.size.toDouble()
+                                    val pct = (exactProgress * 100.0).toInt().coerceIn(0, 99)
+                                    val rem = if (exactProgress > 0.01) ((elapsedSec * (1.0 - exactProgress)) / exactProgress).toLong() else null
+                                    onProgress(pct, speedBps, rem)
+                                }
+                            }
+                        }
                         out.flush()
                     }
                     tmpSeg.renameTo(segFile)
                 }
-                sessionBytes += segFile.length()
             }
             val elapsedSec = ((System.currentTimeMillis() - startTime) / 1000.0).coerceAtLeast(0.1)
             val speedBps = (sessionBytes / elapsedSec).toLong()
@@ -954,6 +1088,7 @@ class N3u8DlEngine(private val appContext: Context) {
             val rem = if (idx + 1 < urls.size && pct > 0) {
                 ((elapsedSec * (urls.size - idx - 1)) / (idx + 1)).toLong()
             } else 0L
+            lastEmitMs = System.currentTimeMillis()
             onProgress(pct, speedBps, rem)
         }
 
@@ -1056,7 +1191,12 @@ class N3u8DlEngine(private val appContext: Context) {
                         lastReportMs = now
                         val elapsedSec = ((now - startMs) / 1000.0).coerceAtLeast(0.1)
                         val speed = ((downloaded - startOffset) / elapsedSec).toLong()
-                        val pct = if (totalBytes > 0) ((downloaded * 100) / totalBytes).toInt().coerceIn(0, 100) else 50
+                        val pct = if (totalBytes > 0) {
+                            ((downloaded * 100) / totalBytes).toInt().coerceIn(0, 100)
+                        } else {
+                            // Incremental progress when Content-Length is omitted on chunked HLS/DASH streams
+                            ((10L + (downloaded / (128L * 1024L)) * 3L)).toInt().coerceIn(5, 95)
+                        }
                         val rem = if (totalBytes > 0 && speed > 0) ((totalBytes - downloaded) / speed) else null
                         onProgress(pct, speed, rem)
                     }

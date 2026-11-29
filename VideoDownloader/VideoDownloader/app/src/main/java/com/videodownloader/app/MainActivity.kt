@@ -307,10 +307,11 @@ private fun AppScaffold(
                 arguments = listOf(navArgument("fetchId") { type = NavType.StringType }),
             ) { backStack ->
                 val fetchId = backStack.arguments?.getString("fetchId").orEmpty()
+                val isPlaylistEdit = !app.fetchResultCache[fetchId]?.playlistSessionId.isNullOrBlank()
                 FetchResultsScreen(
                     fetchId = fetchId,
                     onDownloadStarted = {
-                        if (launchedFromShare) {
+                        if (launchedFromShare && !isPlaylistEdit) {
                             launchedFromShare = false
                             onShareFlowDownloadComplete()
                         } else {
@@ -318,7 +319,7 @@ private fun AppScaffold(
                         }
                     },
                     onBack = {
-                        if (launchedFromShare) {
+                        if (launchedFromShare && !isPlaylistEdit) {
                             launchedFromShare = false
                             onFinishActivity()
                         } else {
@@ -376,25 +377,19 @@ private fun AppScaffold(
                         navController.navigate(Screen.VideoWiseQuality.createRoute(sessionId))
                     },
                     onDownloadQueued = { queuedCount ->
-                        val msg = "$queuedCount videos added to downloads"
-                        if (launchedFromShare) {
-                            launchedFromShare = false
-                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
-                            onShareFlowDownloadComplete()
-                        } else {
-                            app.emitSnackbar(msg)
-                            navController.navigate(Screen.DownloadManager.route) {
-                                popUpTo(Screen.Home.route) { saveState = true }
-                                launchSingleTop = true
-                            }
+                        launchedFromShare = false
+                        app.emitSnackbar("$queuedCount videos added to downloads")
+                        navController.navigate(Screen.DownloadManager.route) {
+                            popUpTo(Screen.Home.route) { saveState = true }
+                            launchSingleTop = true
                         }
                     },
                     onBack = {
-                        if (launchedFromShare) {
-                            launchedFromShare = false
-                            onFinishActivity()
-                        } else {
-                            navController.popBackStack()
+                        launchedFromShare = false
+                        if (!navController.popBackStack()) {
+                            navController.navigate(Screen.Home.route) {
+                                popUpTo(0) { inclusive = true }
+                            }
                         }
                     },
                 )
@@ -413,17 +408,11 @@ private fun AppScaffold(
                         navController.navigate(Screen.FetchResults.createRoute(fetchId))
                     },
                     onStartDownload = { queuedCount ->
-                        val msg = "$queuedCount videos added to downloads"
-                        if (launchedFromShare) {
-                            launchedFromShare = false
-                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
-                            onShareFlowDownloadComplete()
-                        } else {
-                            app.emitSnackbar(msg)
-                            navController.navigate(Screen.DownloadManager.route) {
-                                popUpTo(Screen.Home.route) { saveState = true }
-                                launchSingleTop = true
-                            }
+                        launchedFromShare = false
+                        app.emitSnackbar("$queuedCount videos added to downloads")
+                        navController.navigate(Screen.DownloadManager.route) {
+                            popUpTo(Screen.Home.route) { saveState = true }
+                            launchSingleTop = true
                         }
                     },
                     onBack = { navController.popBackStack() },

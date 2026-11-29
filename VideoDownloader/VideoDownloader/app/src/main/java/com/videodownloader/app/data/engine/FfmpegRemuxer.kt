@@ -287,9 +287,13 @@ class FfmpegRemuxer(private val appContext: Context) {
         fun isX86Host(): Boolean =
             Build.SUPPORTED_ABIS.any { it.contains("x86", ignoreCase = true) }
 
+        /** True only when an x86/x86_64 host is running ARM-translated native libs via binfmt_misc. */
+        fun isRunningTranslatedArm(context: Context): Boolean =
+            isX86Host() && File(context.applicationInfo.nativeLibraryDir).name.startsWith("arm", ignoreCase = true)
+
         fun configureFfmpegEnv(context: Context, pb: ProcessBuilder) {
             // Avoid poisoning x86_64 host ndk_translation (binfmt_misc) with arm64 libandroid.so / libxml2.so
-            if (isX86Host()) return
+            if (isRunningTranslatedArm(context)) return
             runCatching { com.yausername.ffmpeg.FFmpeg.getInstance().init(context) }
             val ffmpegLibDir = File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib")
             val pythonLibDir = File(context.noBackupFilesDir, "youtubedl-android/packages/python/usr/lib")

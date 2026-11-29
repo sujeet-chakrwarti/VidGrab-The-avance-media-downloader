@@ -1,7 +1,10 @@
 package com.videodownloader.app
 
+import com.videodownloader.app.data.engine.DownloadRouter
+import com.videodownloader.app.data.engine.N3u8DlEngine
 import com.videodownloader.app.data.engine.PlaylistEngine
 import com.videodownloader.app.data.model.*
+import com.videodownloader.app.ui.playlist.PlaylistQueueHelper
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -130,5 +133,123 @@ class V5FeaturesUnitTest {
         val customRes = resolveSponsorBlockFilters(true, SponsorBlockMode.CUSTOM, custom)
         assertEquals(listOf("sponsor"), customRes.removeIds)
         assertEquals(listOf("poi_highlight"), customRes.markIds)
+    }
+
+    @Test
+    fun n3u8CliProgress_parsesSpectreConsoleAndSegmentProgress() {
+        val line1 = "\u001B[32mVid  1920x1080 | 45.2% 12.34MB/27.30MB 2.40MB/s 00:00:06\u001B[0m"
+        val p1 = N3u8DlEngine.parseCliProgressLine(line1)
+        assertNotNull(p1)
+        assertEquals(45, p1?.percent)
+        assertTrue((p1?.speedBps ?: 0L) > 2_000_000L)
+        assertEquals(6L, p1?.etaSec)
+
+        val line2 = "Aud ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  35/100  70.0% 512KB/s 01:15"
+        val p2 = N3u8DlEngine.parseCliProgressLine(line2)
+        assertNotNull(p2)
+        assertEquals(70, p2?.percent)
+        assertTrue((p2?.speedBps ?: 0L) in 500_000L..600_000L)
+        assertEquals(75L, p2?.etaSec)
+
+        // Wall-clock log prefix before % must not be mistaken for an ETA
+        val line3 = "13:19:37.284 INFO : Start downloading...Vid 1920x1080 | 3200 Kbps 5/10 50.00% 2.10MBps --:--:--"
+        val p3 = N3u8DlEngine.parseCliProgressLine(line3)
+        assertNotNull(p3)
+        assertEquals(50, p3?.percent)
+        assertNull(p3?.etaSec)
+
+        assertNull(N3u8DlEngine.parseCliProgressLine("INFO : Loading URL..."))
+    }
+
+    @Test
+    fun dualStreamProgress_buildsTwoBarsForSeparateAndSynthMix() {
+        val v = vidStream("v1080", 1080).copy(estimatedSizeBytes = 20_000_000L)
+        val a = audStream("a128", 128).copy(estimatedSizeBytes = 2_000_000L)
+        val sepSel = StreamSelection(video = v, audio = listOf(a))
+        val sepBars = DownloadRouter.buildInitialStreamProgress(sepSel)
+        assertEquals(2, sepBars.size)
+        assertTrue(sepBars[0].label.startsWith("Video"))
+        assertTrue(sepBars[1].label.startsWith("Audio"))
+
+        val synthMix = StreamFormat(
+            id = "synth_v1080:::a128",
+            kind = StreamKind.MIX,
+            qualityLabel = "1080p",
+            codec = "avc1+mp4a",
+            container = "mp4",
+            estimatedSizeBytes = 22_000_000L,
+            effectiveResolutionPx = 1080,
+            directUrl = "https://example.com/v1080.mp4:::https://example.com/a128.m4a:::mp4:::m4a",
+            isSynthesized = true,
+        )
+        val synthBars = DownloadRouter.buildInitialStreamProgress(StreamSelection(mix = synthMix))
+        assertEquals(2, synthBars.size)
+        assertTrue(synthBars[0].label.startsWith("Video"))
+        assertTrue(synthBars[1].label.startsWith("Audio"))
+
+        val singleMix = StreamFormat(
+            id = "18",
+            kind = StreamKind.MIX,
+            qualityLabel = "360p",
+            codec = "avc1",
+            container = "mp4",
+            estimatedSizeBytes = 8_000_000L,
+            directUrl = "https://example.com/18.mp4",
+        )
+        assertTrue(DownloadRouter.buildInitialStreamProgress(StreamSelection(mix = singleMix)).isEmpty())
+    }
+
+    @Test
+    fun playlistUnionAndAutoLowerQualityFallback_workAsDesigned() {
+        val e1 = PlaylistEntry("id1", "Episode 01", "https://example.com/1", playlistIndex = 0)
+        val e2 = PlaylistEntry("id2", "Episode 02", "https://example.com/2", playlistIndex = 1)
+        val r1 = FetchResult(
+            "https://example.com/1", "Episode 01", null, emptyList(),
+            listOf(vidStream("v1080", 1080), vidStream("v720", 720)),
+            listOf(audStream("a128", 128)),
+            emptyList(), RequestHeaders(), 3,
+        )
+        val r2 = FetchResult(
+            "https://example.com/2", "Episode 02", null, emptyList(),
+            listOf(vidStream("v720_2", 720), vidStream("v360_2", 360)),
+            listOf(audStream("a128_2", 128)),
+            emptyList(), RequestHeaders(), 3,
+        )
+        val qualities = PlaylistEngine.computePlaylistQualities(
+            listOf(
+                PlaylistVideoAnalysis(e1, PlaylistVideoState.READY, r1),
+                PlaylistVideoAnalysis(e2, PlaylistVideoState.READY, r2),
+            )
+        )
+        val q1080 = qualities.videoQualities.firstOrNull { it.heightPx == 1080 }
+        assertNotNull(q1080)
+        assertEquals(1, q1080?.availableCount)
+        assertEquals(2, q1080?.totalReadyCount)
+
+        val resolved1 = PlaylistEngine.resolveEffectiveSelection(q1080!!, r1)
+        assertTrue(resolved1.isExactMatch)
+        assertFalse(resolved1.usedLowerFallback)
+
+        val resolved2 = PlaylistEngine.resolveEffectiveSelection(q1080, r2)
+        assertFalse(resolved2.isExactMatch)
+        assertTrue(resolved2.usedLowerFallback)
+        assertEquals("720p", resolved2.matchedLabel)
+        assertEquals("v720_2", resolved2.selection?.video?.id)
+    }
+
+    @Test
+    fun playlistRangeParserAndFormatter_andHlsDetection() {
+        val parsed = PlaylistEngine.parseVideoRange("1-3, 5, 8-10", totalCount = 12)
+        assertEquals(setOf(0, 1, 2, 4, 7, 8, 9), parsed)
+
+        val entries = (1..10).map { i ->
+            PlaylistEntry("id_$i", "Ep $i", "https://example.com/$i", playlistIndex = i - 1)
+        }
+        val excluded = entries.mapIndexedNotNull { idx, e -> if (idx !in parsed!!) e.id else null }.toSet()
+        assertEquals("1-3,5,8-10", PlaylistQueueHelper.formatEntryRange(entries, excluded))
+
+        assertTrue(PlaylistEngine.containsHlsOrDash("https://cdn.example.com/live/master.m3u8?token=abc"))
+        assertTrue(PlaylistEngine.containsHlsOrDash("https://cdn.example.com/dash/manifest.mpd"))
+        assertFalse(PlaylistEngine.containsHlsOrDash("https://example.com/playlist?list=PL123"))
     }
 }

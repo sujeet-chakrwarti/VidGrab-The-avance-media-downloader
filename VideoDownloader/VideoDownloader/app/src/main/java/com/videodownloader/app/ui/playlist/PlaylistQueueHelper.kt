@@ -1,6 +1,7 @@
 package com.videodownloader.app.ui.playlist
 
 import com.videodownloader.app.VideoDownloaderApp
+import com.videodownloader.app.data.engine.PlaylistEngine
 import com.videodownloader.app.data.engine.PlaylistSessionState
 import com.videodownloader.app.data.model.*
 import kotlinx.serialization.encodeToString
@@ -58,10 +59,15 @@ object PlaylistQueueHelper {
     ): List<DownloadItem> {
         val now = System.currentTimeMillis()
         val common = session.selectedCommonQuality
-        return session.info.entries.mapIndexed { idx, entry ->
-            val createdMs = now + session.info.entries.size - idx
+        val entries = session.info.entries
+        return entries.mapIndexedNotNull { idx, entry ->
+            if (!session.isEntryIncluded(entry.id)) {
+                return@mapIndexedNotNull null
+            }
+            val createdMs = now + entries.size - idx
             val overrideSelection = session.perVideoOverrides[entry.id]
-            val analysisState = session.analyses[entry.id]?.state
+            val analysis = session.analyses[entry.id]
+            val analysisState = analysis?.state
 
             when {
                 overrideSelection != null && overrideSelection.isValid -> {
@@ -70,7 +76,10 @@ object PlaylistQueueHelper {
                         title = entry.title,
                         thumbnailUrl = entry.thumbnailUrl ?: session.info.firstThumbnailUrl,
                         sourceUrl = entry.url,
-                        selection = overrideSelection,
+                        selection = overrideSelection.copy(
+                            includeChapters = session.includeChapters || overrideSelection.includeChapters,
+                            includeThumbnail = session.includeThumbnail || overrideSelection.includeThumbnail,
+                        ),
                         headers = session.headers,
                         status = DownloadStatus.QUEUED,
                         outputContainer = pickContainer(overrideSelection),
@@ -81,22 +90,33 @@ object PlaylistQueueHelper {
                     )
                 }
                 analysisState == PlaylistVideoState.FAILED -> {
-                    DownloadItem(
-                        id = UUID.randomUUID().toString(),
-                        title = entry.title,
-                        thumbnailUrl = entry.thumbnailUrl ?: session.info.firstThumbnailUrl,
-                        sourceUrl = entry.url,
-                        selection = StreamSelection(),
-                        headers = session.headers,
-                        status = DownloadStatus.FAILED,
-                        durationMs = entry.durationMs,
-                        createdAtMillis = createdMs,
-                        errorMessage = "Skipped · Video unavailable",
-                        playlistId = session.info.playlistId,
-                        playlistTitle = session.info.title,
-                        isSkipped = true,
-                        skipReason = "Video unavailable",
-                    )
+                    null
+                }
+                common != null && analysis?.fetchResult != null -> {
+                    val resolved = PlaylistEngine.resolveEffectiveSelection(common, analysis.fetchResult)
+                    val resolvedSelection = resolved.selection
+                    if (resolvedSelection != null && resolvedSelection.isValid) {
+                        val withExtras = resolvedSelection.copy(
+                            includeChapters = session.includeChapters,
+                            includeThumbnail = session.includeThumbnail,
+                        )
+                        DownloadItem(
+                            id = UUID.randomUUID().toString(),
+                            title = entry.title,
+                            thumbnailUrl = entry.thumbnailUrl ?: session.info.firstThumbnailUrl,
+                            sourceUrl = entry.url,
+                            selection = withExtras,
+                            headers = session.headers,
+                            status = DownloadStatus.QUEUED,
+                            outputContainer = pickContainer(withExtras),
+                            durationMs = entry.durationMs,
+                            createdAtMillis = createdMs,
+                            playlistId = session.info.playlistId,
+                            playlistTitle = session.info.title,
+                        )
+                    } else {
+                        null
+                    }
                 }
                 common != null -> {
                     val choiceJson = json.encodeToString(common)
@@ -128,30 +148,147 @@ object PlaylistQueueHelper {
                         playlistTitle = session.info.title,
                     )
                 }
-                else -> {
-                    DownloadItem(
-                        id = UUID.randomUUID().toString(),
-                        title = entry.title,
-                        thumbnailUrl = entry.thumbnailUrl ?: session.info.firstThumbnailUrl,
-                        sourceUrl = entry.url,
-                        selection = StreamSelection(),
-                        headers = session.headers,
-                        status = DownloadStatus.FAILED,
-                        durationMs = entry.durationMs,
-                        createdAtMillis = createdMs,
-                        errorMessage = "Skipped · No quality chosen",
-                        playlistId = session.info.playlistId,
-                        playlistTitle = session.info.title,
-                        isSkipped = true,
-                        skipReason = "No quality chosen",
-                    )
-                }
+                else -> null
             }
         }
     }
 
     suspend fun enqueueItems(app: VideoDownloaderApp, items: List<DownloadItem>) {
         items.forEach { app.downloadRepository.upsert(it) }
+    }
+
+    enum class EntryDisplayTier {
+        SELECTED,
+        LOWER_QUALITY,
+        SKIPPED,
+    }
+
+    data class EntryQualityStatus(
+        val tier: EntryDisplayTier,
+        val subtitle: String,
+        val resolved: ResolvedEntryQuality? = null,
+        val isCustomOverride: Boolean = false,
+        val isUnavailable: Boolean = false,
+    )
+
+    data class PlaylistSelectionSummary(
+        val totalCount: Int,
+        val selectedCount: Int,
+        val fallbackCount: Int,
+        val overrideCount: Int,
+    )
+
+    fun evaluateEntryQuality(
+        session: PlaylistSessionState,
+        entry: PlaylistEntry,
+        choice: PlaylistQualityChoice?,
+    ): EntryQualityStatus {
+        val included = session.isEntryIncluded(entry.id)
+        val analysis = session.analyses[entry.id]
+        val overrideSel = session.perVideoOverrides[entry.id]
+
+        if (!included) {
+            return EntryQualityStatus(
+                tier = EntryDisplayTier.SKIPPED,
+                subtitle = "Skipped",
+            )
+        }
+        if (analysis?.state == PlaylistVideoState.FAILED) {
+            return EntryQualityStatus(
+                tier = EntryDisplayTier.SKIPPED,
+                subtitle = "Unavailable",
+                isUnavailable = true,
+            )
+        }
+        if (overrideSel != null && overrideSel.isValid) {
+            val label = overrideSel.mix?.qualityLabel
+                ?: overrideSel.video?.qualityLabel
+                ?: overrideSel.audio.firstOrNull()?.qualityLabel
+                ?: choice?.displayLabel
+                ?: "Custom"
+            val subtitle = if (choice == null || label.equals(choice.displayLabel, ignoreCase = true)) {
+                label
+            } else {
+                "$label · Custom"
+            }
+            return EntryQualityStatus(
+                tier = EntryDisplayTier.SELECTED,
+                subtitle = subtitle,
+                isCustomOverride = true,
+            )
+        }
+        if (choice != null && analysis?.fetchResult != null) {
+            val resolved = PlaylistEngine.resolveEffectiveSelection(choice, analysis.fetchResult)
+            return when {
+                resolved.usedLowerFallback -> EntryQualityStatus(
+                    tier = EntryDisplayTier.LOWER_QUALITY,
+                    subtitle = "${resolved.matchedLabel} · ${choice.displayLabel} not available",
+                    resolved = resolved,
+                )
+                resolved.selection != null -> EntryQualityStatus(
+                    tier = EntryDisplayTier.SELECTED,
+                    subtitle = resolved.matchedLabel.ifBlank { choice.displayLabel },
+                    resolved = resolved,
+                )
+                else -> EntryQualityStatus(
+                    tier = EntryDisplayTier.SKIPPED,
+                    subtitle = "No stream found",
+                    resolved = resolved,
+                    isUnavailable = true,
+                )
+            }
+        }
+        return EntryQualityStatus(
+            tier = EntryDisplayTier.SELECTED,
+            subtitle = choice?.displayLabel ?: "Auto",
+        )
+    }
+
+    fun evaluatePlaylistSummary(
+        session: PlaylistSessionState,
+        choice: PlaylistQualityChoice?,
+    ): PlaylistSelectionSummary {
+        var selectedCount = 0
+        var fallbackCount = 0
+        var overrideCount = 0
+        session.info.entries.forEach { entry ->
+            val st = evaluateEntryQuality(session, entry, choice)
+            if (st.tier != EntryDisplayTier.SKIPPED) {
+                selectedCount++
+                if (st.tier == EntryDisplayTier.LOWER_QUALITY) fallbackCount++
+                if (st.isCustomOverride) overrideCount++
+            }
+        }
+        return PlaylistSelectionSummary(
+            totalCount = session.info.entries.size,
+            selectedCount = selectedCount,
+            fallbackCount = fallbackCount,
+            overrideCount = overrideCount,
+        )
+    }
+
+    /** Formats sorted 0-based included indices into compact 1-based ranges like "1-5,9,12-16". */
+    fun formatEntryRange(entries: List<PlaylistEntry>, excludedIds: Set<String>): String {
+        val includedIndices = entries.mapIndexedNotNull { idx, entry ->
+            if (entry.id !in excludedIds) idx + 1 else null
+        }
+        if (includedIndices.isEmpty()) return ""
+        if (includedIndices.size == entries.size) return ""
+        val parts = mutableListOf<String>()
+        var rangeStart = includedIndices[0]
+        var prev = includedIndices[0]
+        for (i in 1 until includedIndices.size) {
+            val cur = includedIndices[i]
+            if (cur == prev + 1) {
+                prev = cur
+            } else {
+                parts += if (rangeStart == prev) "$rangeStart" else "$rangeStart-$prev"
+                rangeStart = cur
+                prev = cur
+            }
+        }
+        parts += if (rangeStart == prev) "$rangeStart" else "$rangeStart-$prev"
+        return parts.joinToString(",")
     }
 
     private fun pickContainer(selection: StreamSelection): String {

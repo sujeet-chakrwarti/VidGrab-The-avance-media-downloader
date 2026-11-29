@@ -35,11 +35,7 @@ data class HomeUiState(
     val invalidUrlError: Boolean = false,
     val shakeCounter: Int = 0,
     val routeError: RouteResult? = null,
-    val playlistSheetOpen: Boolean = false,
-    val playlistIsChecking: Boolean = false,
-    val playlistCheckResult: PlaylistCheckResult? = null,
-    val playlistSession: PlaylistSessionState? = null,
-    val playlistUrl: String = "",
+    val openPlaylistSessionId: String? = null,
 )
 
 class HomeViewModel(
@@ -109,6 +105,28 @@ class HomeViewModel(
 
         val normalized = normalizeUrlForBrowserOrFetch(state.url)
         val cleanedUrl = if (PlaylistEngine.isPlaylistUrl(normalized)) normalized else cleanVideoUrl(normalized)
+        val headers = RequestHeaders(
+            origin = state.origin.ifBlank { null },
+            referer = state.referer.ifBlank { null },
+            userAgent = state.userAgent.ifBlank { null },
+            cookie = state.cookie.ifBlank { null },
+            custom = state.customHeaders.filter { it.key.isNotBlank() }.map { CustomHeader(it.key, it.value) },
+        )
+
+        if (!forceDirect && PlaylistEngine.isPlaylistUrl(cleanedUrl)) {
+            val session = PlaylistSessionState.pending(cleanedUrl, headers)
+            app.playlistSessions[session.id] = session
+            _uiState.update {
+                it.copy(
+                    isFetching = false,
+                    retryStatus = null,
+                    invalidUrlError = false,
+                    routeError = null,
+                    openPlaylistSessionId = session.id,
+                )
+            }
+            return
+        }
 
         _uiState.update {
             it.copy(
@@ -125,13 +143,6 @@ class HomeViewModel(
                 val appSettings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
                 val multiAudio = appSettings?.multiAudioTrackEnabled ?: false
                 val sbEnabled = appSettings?.sponsorBlockEnabled ?: false
-                val headers = RequestHeaders(
-                    origin = state.origin.ifBlank { null },
-                    referer = state.referer.ifBlank { null },
-                    userAgent = state.userAgent.ifBlank { null },
-                    cookie = state.cookie.ifBlank { null },
-                    custom = state.customHeaders.filter { it.key.isNotBlank() }.map { CustomHeader(it.key, it.value) },
-                )
                 when (val result = router.fetch(
                     url = cleanedUrl,
                     headers = headers,
@@ -144,51 +155,14 @@ class HomeViewModel(
                     }
                 )) {
                     is RouteResult.PlaylistDetected -> {
-                        val pCheck = playlistEngine.checkPlaylist(
-                            url = result.url,
-                            headers = headers,
-                            maxRetries = 2,
-                            onRetry = { a, m -> _uiState.update { it.copy(retryStatus = a to m) } }
-                        )
-                        when (pCheck) {
-                            is PlaylistCheckResult.Ready -> {
-                                val session = PlaylistSessionState(info = pCheck.info, headers = headers)
-                                app.playlistSessions[session.id] = session
-                                _uiState.update {
-                                    it.copy(
-                                        isFetching = false,
-                                        retryStatus = null,
-                                        playlistSheetOpen = true,
-                                        playlistIsChecking = false,
-                                        playlistCheckResult = pCheck,
-                                        playlistSession = session,
-                                        playlistUrl = result.url,
-                                    )
-                                }
-                            }
-                            is PlaylistCheckResult.EmptyPlaylist,
-                            is PlaylistCheckResult.AllUnavailable -> {
-                                _uiState.update {
-                                    it.copy(
-                                        isFetching = false,
-                                        retryStatus = null,
-                                        playlistSheetOpen = true,
-                                        playlistIsChecking = false,
-                                        playlistCheckResult = pCheck,
-                                        playlistSession = null,
-                                        playlistUrl = result.url,
-                                    )
-                                }
-                            }
-                            is PlaylistCheckResult.Failure -> {
-                                _uiState.update {
-                                    it.copy(
-                                        isFetching = false,
-                                        retryStatus = null,
-                                        routeError = pCheck.routeError,
-                                    )
-                                }
-                            }
+                        val session = PlaylistSessionState.pending(result.url, headers)
+                        app.playlistSessions[session.id] = session
+                        _uiState.update {
+                            it.copy(
+                                isFetching = false,
+                                retryStatus = null,
+                                openPlaylistSessionId = session.id,
+                            )
                         }
                     }
                     is RouteResult.Fetched -> {
@@ -219,7 +193,7 @@ class HomeViewModel(
         }
     }
 
-    fun dismissPlaylistSheet() = _uiState.update { it.copy(playlistSheetOpen = false) }
+    fun consumeOpenPlaylistSession() = _uiState.update { it.copy(openPlaylistSessionId = null) }
 
     private fun cleanVideoUrl(url: String): String {
         try {

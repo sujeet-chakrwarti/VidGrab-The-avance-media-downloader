@@ -1,10 +1,9 @@
 package com.videodownloader.app.ui.playlist
 
 import android.content.Intent
-import androidx.activity.compose.BackHandler
+import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,7 +12,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
-import androidx.compose.material.icons.rounded.*
+import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -23,18 +25,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
-import com.videodownloader.app.data.engine.PlaylistCommonQualities
+import com.videodownloader.app.VideoDownloaderApp
+import com.videodownloader.app.data.engine.PlaylistCheckResult
 import com.videodownloader.app.data.engine.PlaylistEngine
 import com.videodownloader.app.data.engine.PlaylistSessionState
+import com.videodownloader.app.data.engine.RouteResult
 import com.videodownloader.app.data.model.PlaylistQualityChoice
 import com.videodownloader.app.data.model.PlaylistQualityKind
 import com.videodownloader.app.data.model.PlaylistVideoState
@@ -43,17 +50,11 @@ import com.videodownloader.app.ui.components.GradientButton
 import com.videodownloader.app.ui.components.PillChip
 import com.videodownloader.app.ui.theme.LocalActionGradient
 import com.videodownloader.app.ui.theme.LocalChipPalette
+import com.videodownloader.app.ui.theme.LocalIsDarkTheme
 import com.videodownloader.app.ui.theme.ThumbnailGradient
-import com.videodownloader.app.ui.theme.tabular
-import com.videodownloader.app.util.currentApp
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-/**
- * Full-screen Playlist Fetch Results (§2.5, §4.10, Design §14).
- * Runs bounded 3-concurrent analysis with 10-minute cache and builds the common quality intersection.
- */
 @Composable
 fun PlaylistFetchResultsScreen(
     sessionId: String,
@@ -61,144 +62,209 @@ fun PlaylistFetchResultsScreen(
     onDownloadQueued: (queuedCount: Int) -> Unit,
     onBack: () -> Unit,
 ) {
-    val app = currentApp()
+    val context = LocalContext.current
+    val app = context.applicationContext as VideoDownloaderApp
     val session = app.playlistSessions[sessionId]
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val chips = LocalChipPalette.current
+    val isDark = LocalIsDarkTheme.current
+
     if (session == null) {
-        LaunchedEffect(Unit) { onBack() }
+        PlaylistMissingState(onBack = onBack)
         return
     }
 
-    val scope = rememberCoroutineScope()
-    val chips = LocalChipPalette.current
-    val view = LocalView.current
-
-    var isAnalyzing by remember { mutableStateOf(!session.analysisCompleted) }
-    var doneCount by remember { mutableIntStateOf(session.analyzedDone) }
-    val totalCount = session.info.entries.size
-
-    var commonQualities by remember {
-        mutableStateOf(PlaylistEngine.computeCommonQualities(session.analyses.values.toList()))
+    var info by remember(sessionId) { mutableStateOf(session.info) }
+    var isResolving by remember(sessionId) {
+        mutableStateOf(session.isResolvingPlaylist && session.info.entries.isEmpty())
     }
-    var selectedQuality by remember { mutableStateOf(session.selectedCommonQuality) }
-    var includeChapters by remember { mutableStateOf(session.includeChapters) }
-    var includeThumbnail by remember { mutableStateOf(session.includeThumbnail) }
-
-    var videoExpanded by rememberSaveable { mutableStateOf(true) }
-    var audioExpanded by rememberSaveable { mutableStateOf(false) }
-
+    var resolveError by remember(sessionId) { mutableStateOf(session.checkError) }
+    var isAnalyzing by remember(sessionId) { mutableStateOf(session.isAnalyzing) }
+    var analyzedDone by remember(sessionId) { mutableIntStateOf(session.analyzedDone) }
+    var currentEpisodeTitle by remember(sessionId) { mutableStateOf(session.currentAnalyzingTitle) }
+    var retryTick by remember(sessionId) { mutableIntStateOf(0) }
+    var revisionTick by remember(sessionId) { mutableIntStateOf(0) }
+    var isVideoTab by rememberSaveable(sessionId) {
+        mutableStateOf(session.selectedCommonQuality?.kind != PlaylistQualityKind.AUDIO)
+    }
+    var selectedChoice by remember(sessionId) { mutableStateOf(session.selectedCommonQuality) }
     var analysisJob by remember { mutableStateOf<Job?>(null) }
 
-    fun applyDefaultSelectionAfterAnalysis(common: PlaylistCommonQualities) {
-        if (session.selectedCommonQuality != null) {
-            selectedQuality = session.selectedCommonQuality
+    var commonQualities by remember(sessionId) {
+        mutableStateOf(PlaylistEngine.computePlaylistQualities(session.analyses.values.toList()))
+    }
+
+    // Refresh selection & fallback summary whenever returning from Choose Video
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, sessionId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                selectedChoice = session.selectedCommonQuality
+                revisionTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun pickDefaultChoice(qualities: com.videodownloader.app.data.engine.PlaylistCommonQualities) {
+        val current = selectedChoice ?: session.selectedCommonQuality
+        if (current != null) {
+            selectedChoice = current
+            session.selectedCommonQuality = current
+            isVideoTab = current.kind != PlaylistQualityKind.AUDIO
             return
         }
-        val preferred = if (!session.sheetIsAudioTab) {
-            common.videoQualities.firstOrNull { it.heightPx == session.sheetVideoHeight }
-                ?: common.videoQualities.firstOrNull()
-        } else {
-            common.audioQualities.minByOrNull { kotlin.math.abs(it.bitrateKbps - session.sheetAudioKbps) }
-                ?: common.videoQualities.firstOrNull()
-        }
-        selectedQuality = preferred
-        session.selectedCommonQuality = preferred
+        val preferredVideo = qualities.videoQualities.firstOrNull { it.heightPx == 1080 }
+            ?: qualities.videoQualities.firstOrNull()
+        val chosen = preferredVideo ?: qualities.audioQualities.firstOrNull()
+        selectedChoice = chosen
+        session.selectedCommonQuality = chosen
+        isVideoTab = chosen?.kind != PlaylistQualityKind.AUDIO
     }
 
-    fun startAnalysis(retryFailedOnly: Boolean = false) {
-        analysisJob?.cancel()
-        if (retryFailedOnly) {
-            session.analyses.values.filter { it.state == PlaylistVideoState.FAILED }.forEach {
-                session.analyses[it.entry.id] = it.copy(state = PlaylistVideoState.PENDING, error = null)
-            }
-        }
-        isAnalyzing = true
-        session.isAnalyzing = true
-        analysisJob = scope.launch {
-            try {
-                app.playlistEngine.analyzePlaylist(session) { done, _ ->
-                    doneCount = done
-                    session.analyzedDone = done
+    // Immediately resolve playlist URL (if pending) and start analyzing all videos in parallel
+    LaunchedEffect(sessionId, retryTick) {
+        if (session.info.entries.isEmpty() && !session.pendingUrl.isNullOrBlank()) {
+            isResolving = true
+            resolveError = null
+            session.isResolvingPlaylist = true
+            session.checkError = null
+
+            when (val res = app.playlistEngine.checkPlaylist(session.pendingUrl!!, session.headers)) {
+                is PlaylistCheckResult.Ready -> {
+                    session.setInfoAndPopulate(res.info)
+                    info = res.info
+                    isResolving = false
                 }
-                val computed = PlaylistEngine.computeCommonQualities(session.analyses.values.toList())
-                commonQualities = computed
-                session.analysisCompleted = true
-                session.isAnalyzing = false
-                isAnalyzing = false
-                applyDefaultSelectionAfterAnalysis(computed)
-            } catch (_: CancellationException) {
-                session.isAnalyzing = false
-                isAnalyzing = false
+                is PlaylistCheckResult.EmptyPlaylist -> {
+                    val err = RouteResult.EmptyFormatList
+                    resolveError = err
+                    session.checkError = err
+                    session.isResolvingPlaylist = false
+                    isResolving = false
+                    return@LaunchedEffect
+                }
+                is PlaylistCheckResult.AllUnavailable -> {
+                    val err = RouteResult.PermanentError("All videos in this playlist are unavailable.")
+                    resolveError = err
+                    session.checkError = err
+                    session.isResolvingPlaylist = false
+                    isResolving = false
+                    return@LaunchedEffect
+                }
+                is PlaylistCheckResult.Failure -> {
+                    resolveError = res.routeError
+                    session.checkError = res.routeError
+                    session.isResolvingPlaylist = false
+                    isResolving = false
+                    return@LaunchedEffect
+                }
             }
         }
-    }
 
-    LaunchedEffect(sessionId) {
-        if (!session.analysisCompleted) {
-            startAnalysis(retryFailedOnly = false)
-        } else {
-            commonQualities = PlaylistEngine.computeCommonQualities(session.analyses.values.toList())
-            applyDefaultSelectionAfterAnalysis(commonQualities)
+        if (session.info.entries.isNotEmpty() && !session.analysisCompleted && analysisJob?.isActive != true) {
+            isAnalyzing = true
+            session.isAnalyzing = true
+            analyzedDone = session.analyses.values.count { it.state != PlaylistVideoState.PENDING }
+            session.analyzedDone = analyzedDone
+            val job = scope.launch {
+                try {
+                    app.playlistEngine.analyzePlaylist(session) { done, _, currentTitle ->
+                        analyzedDone = done
+                        session.analyzedDone = done
+                        if (!currentTitle.isNullOrBlank()) {
+                            currentEpisodeTitle = currentTitle
+                            session.currentAnalyzingTitle = currentTitle
+                        }
+                        if (done % 2 == 0 || done >= session.info.entries.size) {
+                            commonQualities = PlaylistEngine.computePlaylistQualities(session.analyses.values.toList())
+                        }
+                    }
+                    session.analysisCompleted = true
+                } finally {
+                    session.isAnalyzing = false
+                    isAnalyzing = false
+                    val computed = PlaylistEngine.computePlaylistQualities(session.analyses.values.toList())
+                    commonQualities = computed
+                    pickDefaultChoice(computed)
+                    revisionTick++
+                }
+            }
+            analysisJob = job
+        } else if (session.analysisCompleted) {
+            val computed = PlaylistEngine.computePlaylistQualities(session.analyses.values.toList())
+            commonQualities = computed
+            pickDefaultChoice(computed)
+            isAnalyzing = false
         }
     }
 
-    fun cancelAndBack() {
-        analysisJob?.cancel()
-        onBack()
+    val totalCount = info.entries.size
+    val activeQualities = if (isVideoTab) commonQualities.videoQualities else commonQualities.audioQualities
+    val summary = remember(sessionId, revisionTick, selectedChoice, commonQualities, isAnalyzing, totalCount) {
+        PlaylistQueueHelper.evaluatePlaylistSummary(session, selectedChoice)
     }
 
-    BackHandler {
-        cancelAndBack()
-    }
+    val showStickyBottom = !isResolving && !isAnalyzing && resolveError == null && totalCount > 0
 
     Scaffold(
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        containerColor = MaterialTheme.colorScheme.background,
     ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.background),
+                .padding(innerPadding),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Top Bar
+                // Top bar matching mockup ("<- Playlist Fetch Results")
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(
-                        onClick = ::cancelAndBack,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.surface)
-                            .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
+                    Surface(
+                        onClick = {
+                            analysisJob?.cancel()
+                            onBack()
+                        },
+                        modifier = Modifier.size(40.dp),
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp),
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                     }
                     Spacer(Modifier.width(12.dp))
                     Text(
                         text = "Playlist Fetch Results",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.onSurface,
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
                 LazyColumn(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 4.dp,
+                        bottom = if (showStickyBottom) 148.dp else 28.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    // Header Card (§14: 16:9 preview card with playlist_play badge, no duration chip)
+                    // 1. Playlist Header Card
                     item {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
@@ -206,18 +272,18 @@ fun PlaylistFetchResultsScreen(
                             color = MaterialTheme.colorScheme.surface,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
+                            Column(modifier = Modifier.padding(14.dp)) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .aspectRatio(16f / 9f)
                                         .clip(RoundedCornerShape(14.dp))
                                         .background(ThumbnailGradient),
-                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    if (!session.info.firstThumbnailUrl.isNullOrBlank()) {
+                                    val thumb = info.firstThumbnailUrl
+                                    if (!thumb.isNullOrBlank()) {
                                         AsyncImage(
-                                            model = session.info.firstThumbnailUrl,
+                                            model = thumb,
                                             contentDescription = null,
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.fillMaxSize(),
@@ -226,37 +292,46 @@ fun PlaylistFetchResultsScreen(
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.BottomEnd)
-                                            .padding(8.dp)
-                                            .size(28.dp)
+                                            .padding(10.dp)
+                                            .size(34.dp)
                                             .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)),
+                                            .background(Color.White.copy(alpha = 0.92f)),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Rounded.PlaylistPlay,
                                             contentDescription = null,
                                             tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(18.dp),
+                                            modifier = Modifier.size(20.dp),
                                         )
                                     }
                                 }
-                                Spacer(Modifier.height(10.dp))
+
+                                Spacer(Modifier.height(12.dp))
+
                                 Text(
-                                    text = session.info.title,
+                                    text = info.title,
                                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                     color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                Spacer(Modifier.height(6.dp))
+
+                                Spacer(Modifier.height(8.dp))
+
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     PillChip(
-                                        text = session.info.sourceLabel,
+                                        text = info.sourceLabel,
                                         backgroundColor = chips.neutralFill,
                                         contentColor = chips.neutralText,
                                     )
+                                    val countText = when {
+                                        isResolving -> "Loading..."
+                                        totalCount == 1 -> "1 video"
+                                        else -> "$totalCount videos"
+                                    }
                                     PillChip(
-                                        text = "${session.info.entries.size} videos",
+                                        text = countText,
                                         backgroundColor = chips.neutralFill,
                                         contentColor = chips.neutralText,
                                     )
@@ -265,18 +340,48 @@ fun PlaylistFetchResultsScreen(
                         }
                     }
 
-                    if (isAnalyzing) {
+                    // 2. Error card OR Analyzing card OR Fetch Results + Choose Video cards
+                    if (resolveError != null) {
                         item {
-                            val announceBucket = (doneCount / 10) * 10
-                            val progress = if (totalCount > 0) (doneCount.toFloat() / totalCount).coerceIn(0f, 1f) else 0f
-                            val gradient = LocalActionGradient.current
+                            PlaylistResolveErrorCard(
+                                error = resolveError!!,
+                                onRetry = {
+                                    session.isResolvingPlaylist = true
+                                    session.checkError = null
+                                    resolveError = null
+                                    retryTick++
+                                },
+                                onBack = onBack,
+                            )
+                        }
+                    } else if (isResolving || isAnalyzing) {
+                        item {
+                            AnalyzingProgressCard(
+                                isResolving = isResolving,
+                                done = analyzedDone,
+                                total = totalCount,
+                                currentEpisodeTitle = currentEpisodeTitle,
+                                onCancel = {
+                                    if (isResolving) {
+                                        onBack()
+                                    } else {
+                                        analysisJob?.cancel()
+                                        session.isAnalyzing = false
+                                        session.analysisCompleted = true
+                                        isAnalyzing = false
+                                        val computed = PlaylistEngine.computePlaylistQualities(session.analyses.values.toList())
+                                        commonQualities = computed
+                                        pickDefaultChoice(computed)
+                                        revisionTick++
+                                    }
+                                },
+                            )
+                        }
+                    } else {
+                        // Fetch Results card ("2. After fetched.png")
+                        item {
                             Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .semantics {
-                                        liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
-                                        contentDescription = "Analyzing $announceBucket of $totalCount videos"
-                                    },
+                                modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(20.dp),
                                 color = MaterialTheme.colorScheme.surface,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -287,115 +392,131 @@ fun PlaylistFetchResultsScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "Analyzing $doneCount of $totalCount videos...",
-                                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold).tabular(),
-                                                color = MaterialTheme.colorScheme.onSurface,
+                                        Text(
+                                            text = "Fetch Results",
+                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        PillChip(
+                                            text = "${activeQualities.size} ${if (activeQualities.size == 1) "quality" else "qualities"} found",
+                                            backgroundColor = chips.neutralFill,
+                                            contentColor = chips.neutralText,
+                                        )
+                                    }
+
+                                    Spacer(Modifier.height(12.dp))
+
+                                    // Video | Audio segmented pill toggle
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(44.dp),
+                                        shape = RoundedCornerShape(22.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(4.dp),
+                                        ) {
+                                            SegmentTab(
+                                                label = "Video",
+                                                selected = isVideoTab,
+                                                modifier = Modifier.weight(1f),
+                                                onClick = {
+                                                    if (!isVideoTab) {
+                                                        isVideoTab = true
+                                                        val next = commonQualities.videoQualities.firstOrNull { it.heightPx == 1080 }
+                                                            ?: commonQualities.videoQualities.firstOrNull()
+                                                        if (next != null) {
+                                                            selectedChoice = next
+                                                            session.selectedCommonQuality = next
+                                                        }
+                                                    }
+                                                },
                                             )
-                                            Spacer(Modifier.height(2.dp))
+                                            SegmentTab(
+                                                label = "Audio",
+                                                selected = !isVideoTab,
+                                                modifier = Modifier.weight(1f),
+                                                onClick = {
+                                                    if (isVideoTab) {
+                                                        isVideoTab = false
+                                                        val next = commonQualities.audioQualities.firstOrNull()
+                                                        if (next != null) {
+                                                            selectedChoice = next
+                                                            session.selectedCommonQuality = next
+                                                        }
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(Modifier.height(14.dp))
+
+                                    if (activeQualities.isEmpty()) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 12.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
                                             Text(
-                                                text = "Qualities available in every video will be listed here.",
-                                                style = MaterialTheme.typography.bodySmall,
+                                                text = if (isVideoTab) "No video qualities detected yet." else "No audio qualities detected yet.",
+                                                style = MaterialTheme.typography.bodyMedium,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
-                                        }
-                                        TextButton(onClick = ::cancelAndBack) {
-                                            Text("Cancel")
-                                        }
-                                    }
-                                    Spacer(Modifier.height(12.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(6.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.surfaceVariant),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth(progress)
-                                                .fillMaxHeight()
-                                                .background(gradient),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        if (commonQualities.failedCount > 0) {
-                            item {
-                                val k = commonQualities.failedCount
-                                val msg = if (k == 1) {
-                                    "1 video couldn't be read and will be skipped."
-                                } else {
-                                    "$k videos couldn't be read and will be skipped."
-                                }
-                                Surface(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(20.dp),
-                                    color = chips.warningFill,
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Warning,
-                                            contentDescription = null,
-                                            tint = chips.warningText,
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                        Spacer(Modifier.width(10.dp))
-                                        Text(
-                                            text = msg,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = chips.warningText,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        TextButton(onClick = { startAnalysis(retryFailedOnly = true) }) {
-                                            Text("Retry", fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Common Video block
-                        item {
-                            PlaylistQualityBlockCard(
-                                title = "Video",
-                                count = commonQualities.videoQualities.size,
-                                expanded = videoExpanded,
-                                onToggle = { videoExpanded = !videoExpanded },
-                            ) {
-                                if (commonQualities.videoQualities.isEmpty()) {
-                                    Text(
-                                        text = "No video quality is available in every video.",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        text = "Use Video-wise quality to choose for each video.",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                } else {
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        commonQualities.videoQualities.forEachIndexed { idx, choice ->
-                                            val isSelected = selectedQuality == choice
-                                            CommonQualityRow(
-                                                title = choice.displayLabel,
-                                                subtitle = "${choice.containerLabel} · In all ${commonQualities.analyzedCount} videos",
-                                                isBest = idx == 0,
-                                                isSelected = isSelected,
-                                                onClick = {
-                                                    selectedQuality = choice
-                                                    session.selectedCommonQuality = choice
+                                            if (analyzedDone < totalCount) {
+                                                Spacer(Modifier.height(8.dp))
+                                                TextButton(
+                                                    onClick = {
+                                                        session.analysisCompleted = false
+                                                        retryTick++
+                                                    },
+                                                ) {
+                                                    Text("Resume analyzing remaining videos")
                                                 }
+                                            }
+                                        }
+                                    } else {
+                                        // 3-column quality grid
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            activeQualities.chunked(3).forEach { rowChoices ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    rowChoices.forEach { choice ->
+                                                        val isSelected = selectedChoice == choice
+                                                        QualityGridCell(
+                                                            choice = choice,
+                                                            selected = isSelected,
+                                                            modifier = Modifier.weight(1f),
+                                                            onClick = {
+                                                                selectedChoice = choice
+                                                                session.selectedCommonQuality = choice
+                                                                revisionTick++
+                                                            },
+                                                        )
+                                                    }
+                                                    repeat(3 - rowChoices.size) {
+                                                        Spacer(Modifier.weight(1f))
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        val chosen = selectedChoice
+                                        if (chosen != null && summary.fallbackCount > 0 && summary.selectedCount > 0) {
+                                            Spacer(Modifier.height(12.dp))
+                                            val fallbackBlue = if (isDark) Color(0xFF60A5FA) else Color(0xFF1D4ED8)
+                                            val countWord = if (summary.fallbackCount == 1) "video doesn\u2019t" else "videos don\u2019t"
+                                            val verbWord = if (summary.fallbackCount == 1) "It uses" else "They use"
+                                            Text(
+                                                text = "${summary.fallbackCount} of ${summary.selectedCount} $countWord have ${chosen.displayLabel}. $verbWord the next lower quality.",
+                                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                                color = fallbackBlue,
                                             )
                                         }
                                     }
@@ -403,178 +524,128 @@ fun PlaylistFetchResultsScreen(
                             }
                         }
 
-                        // Common Audio block
-                        item {
-                            PlaylistQualityBlockCard(
-                                title = "Audio",
-                                count = commonQualities.audioQualities.size,
-                                expanded = audioExpanded,
-                                onToggle = { audioExpanded = !audioExpanded },
-                            ) {
-                                if (commonQualities.audioQualities.isEmpty()) {
-                                    Text(
-                                        text = "No audio quality is available in every video.",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        text = "Use Video-wise quality to choose for each video.",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                } else {
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        commonQualities.audioQualities.forEachIndexed { idx, choice ->
-                                            val isSelected = selectedQuality == choice
-                                            CommonQualityRow(
-                                                title = choice.displayLabel,
-                                                subtitle = "${choice.containerLabel} · In all ${commonQualities.analyzedCount} videos",
-                                                isBest = idx == 0,
-                                                isSelected = isSelected,
-                                                onClick = {
-                                                    selectedQuality = choice
-                                                    session.selectedCommonQuality = choice
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Include Chapters & Include Thumbnail (§14: No Subtitles block)
+                        // Choose Video card directly below Fetch Results ("2. After fetched.png")
                         item {
                             Surface(
+                                onClick = onOpenVideoWise,
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(20.dp),
                                 color = MaterialTheme.colorScheme.surface,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             ) {
-                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Row(
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable {
-                                                includeChapters = !includeChapters
-                                                session.includeChapters = includeChapters
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
+                                            .size(40.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primaryContainer),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        Checkbox(
-                                            checked = includeChapters,
-                                            onCheckedChange = {
-                                                includeChapters = it
-                                                session.includeChapters = it
-                                            },
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(
-                                            text = "Include Chapters",
-                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                        Icon(
+                                            imageVector = Icons.Rounded.Checklist,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp),
                                         )
                                     }
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable {
-                                                includeThumbnail = !includeThumbnail
-                                                session.includeThumbnail = includeThumbnail
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Checkbox(
-                                            checked = includeThumbnail,
-                                            onCheckedChange = {
-                                                includeThumbnail = it
-                                                session.includeThumbnail = it
-                                            },
-                                        )
-                                        Spacer(Modifier.width(8.dp))
+
+                                    Spacer(Modifier.width(12.dp))
+
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "Include Thumbnail",
-                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                            text = "Choose Video",
+                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        val subParts = buildList {
+                                            add("${summary.selectedCount} of $totalCount selected")
+                                            if (summary.fallbackCount > 0) add("${summary.fallbackCount} lower quality")
+                                            if (summary.overrideCount > 0) add("${summary.overrideCount} custom")
+                                        }
+                                        Text(
+                                            text = subParts.joinToString(" · "),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
+
+                                    Icon(
+                                        imageVector = Icons.Rounded.ChevronRight,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(22.dp),
+                                    )
                                 }
                             }
                         }
                     }
-
-                    item { Spacer(Modifier.height(108.dp)) }
                 }
             }
 
-            // Sticky Bottom Bar (§14)
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .shadow(elevation = 12.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-            ) {
-                Column(
+            // Sticky bottom Download bar ("2. After fetched.png")
+            if (showStickyBottom) {
+                Surface(
                     modifier = Modifier
+                        .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                        .shadow(elevation = 12.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 ) {
-                    val summaryText = selectedQuality?.let { q ->
-                        "${q.displayLabel} · ${q.containerLabel.substringBefore(" ·")} · ${session.info.entries.size} videos"
-                    } ?: "Select a quality to continue"
-
-                    Text(
-                        text = summaryText,
-                        style = MaterialTheme.typography.labelMedium.tabular(),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        OutlinedButton(
-                            onClick = onOpenVideoWise,
-                            enabled = !isAnalyzing,
-                            modifier = Modifier
-                                .weight(0.4f)
-                                .height(56.dp),
-                            shape = CircleShape,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        ) {
-                            Text(
-                                text = "Video-wise quality",
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        val chosen = selectedChoice
+                        val summaryLine = when {
+                            summary.selectedCount <= 0 -> "Select at least 1 video to continue"
+                            chosen != null -> buildList {
+                                add("${summary.selectedCount} ${if (summary.selectedCount == 1) "video" else "videos"}")
+                                add(chosen.displayLabel)
+                                if (summary.fallbackCount > 0) add("${summary.fallbackCount} lower quality")
+                            }.joinToString(" · ")
+                            else -> "${summary.selectedCount} videos selected"
                         }
-                        Box(modifier = Modifier.weight(0.6f)) {
-                            GradientButton(
-                                text = "Download",
-                                icon = Icons.Rounded.Download,
-                                height = 56.dp,
-                                enabled = !isAnalyzing && selectedQuality != null,
-                                onClick = {
-                                    scope.launch {
-                                        val items = PlaylistQueueHelper.buildDownloadItemsFromPlan(session)
-                                        PlaylistQueueHelper.enqueueItems(app, items)
-                                        val intent = Intent(app, DownloadForegroundService::class.java).apply {
-                                            action = DownloadForegroundService.ACTION_START_QUEUE
-                                        }
-                                        runCatching { ContextCompat.startForegroundService(app, intent) }
-                                        runCatching { view.performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM) }
-                                        onDownloadQueued(items.size)
+                        Text(
+                            text = summaryLine,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        val canDownload = summary.selectedCount > 0 && (chosen != null || summary.overrideCount > 0)
+                        GradientButton(
+                            text = "Download",
+                            icon = Icons.Rounded.Download,
+                            height = 54.dp,
+                            enabled = canDownload,
+                            onClick = {
+                                scope.launch {
+                                    session.selectedCommonQuality = selectedChoice
+                                    val items = PlaylistQueueHelper.buildDownloadItemsFromPlan(session)
+                                    if (items.isEmpty()) {
+                                        app.emitSnackbar("No downloadable videos selected")
+                                        return@launch
                                     }
+                                    PlaylistQueueHelper.enqueueItems(app, items)
+                                    val intent = Intent(app, DownloadForegroundService::class.java).apply {
+                                        action = DownloadForegroundService.ACTION_START_QUEUE
+                                    }
+                                    runCatching { ContextCompat.startForegroundService(app, intent) }
+                                    runCatching { view.performHapticFeedback(HapticFeedbackConstants.CONFIRM) }
+                                    onDownloadQueued(items.size)
                                 }
-                            )
-                        }
+                            },
+                        )
                     }
                 }
             }
@@ -583,99 +654,247 @@ fun PlaylistFetchResultsScreen(
 }
 
 @Composable
-private fun PlaylistQualityBlockCard(
-    title: String,
-    count: Int,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-    content: @Composable () -> Unit,
+private fun AnalyzingProgressCard(
+    isResolving: Boolean,
+    done: Int,
+    total: Int,
+    currentEpisodeTitle: String?,
+    onCancel: () -> Unit,
 ) {
+    val gradient = LocalActionGradient.current
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(16.dp)) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onToggle)
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top,
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
-                )
-                PillChip(text = count.toString())
+                Column(modifier = Modifier.weight(1f)) {
+                    val heading = if (isResolving || total <= 0) {
+                        "Analyzing playlist..."
+                    } else {
+                        "Analyzing ${done.coerceIn(1, total)} of $total videos..."
+                    }
+                    Text(
+                        text = heading,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    val subtitle = currentEpisodeTitle?.takeIf { it.isNotBlank() }
+                        ?: "Qualities available in every video will be listed here."
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
                 Spacer(Modifier.width(8.dp))
-                Icon(
-                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+
+                TextButton(
+                    onClick = onCancel,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = "Cancel",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
-            if (expanded) {
-                Spacer(Modifier.height(10.dp))
-                content()
+
+            Spacer(Modifier.height(14.dp))
+
+            if (isResolving || total <= 0) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                )
+            } else {
+                val fraction = (done.toFloat() / total.toFloat()).coerceIn(0.04f, 1f)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(fraction)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(gradient),
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun CommonQualityRow(
-    title: String,
-    subtitle: String,
-    isBest: Boolean,
-    isSelected: Boolean,
+private fun SegmentTab(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    val chips = LocalChipPalette.current
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-        else MaterialTheme.colorScheme.surfaceVariant,
-        border = if (isSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+        onClick = onClick,
+        modifier = modifier.fillMaxHeight(),
+        shape = RoundedCornerShape(18.dp),
+        color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+        shadowElevation = if (selected) 2.dp else 0.dp,
     ) {
-        Row(
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                ),
+                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun QualityGridCell(
+    choice: PlaylistQualityChoice,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val bg = if (selected) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+    }
+    val border = if (selected) {
+        BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+    } else {
+        BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
+    }
+
+    Surface(
+        onClick = onClick,
+        modifier = modifier.height(62.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = bg,
+        border = border,
+    ) {
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .fillMaxSize()
+                .padding(horizontal = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
         ) {
-            RadioButton(selected = isSelected, onClick = onClick)
-            Spacer(Modifier.width(8.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+            Text(
+                text = choice.displayLabel,
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                ),
+                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "${choice.availableCount} of ${choice.totalReadyCount}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlaylistResolveErrorCard(
+    error: RouteResult,
+    onRetry: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val msg = when (error) {
+        is RouteResult.NoInternet -> "No internet connection. Check your network and try again."
+        is RouteResult.EmptyFormatList -> "This playlist has no downloadable videos."
+        is RouteResult.ExpiredLink -> error.rawMessage.ifBlank { "Playlist link expired." }
+        is RouteResult.PermanentError -> error.rawMessage.ifBlank { "Unable to load this playlist." }
+        is RouteResult.ExtractorError -> error.rawMessage.ifBlank { "Couldn\u2019t read this playlist." }
+        RouteResult.UnrecognizedLink -> "Couldn\u2019t recognize this playlist link."
+        else -> "Failed to load playlist."
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = "Couldn\u2019t load playlist",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = msg,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = onBack,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
                 ) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    if (isBest) {
-                        PillChip(
-                            text = "Best",
-                            backgroundColor = chips.primaryFill,
-                            contentColor = chips.primaryText,
-                        )
-                    }
+                    Text("Back")
                 }
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Button(
+                    onClick = onRetry,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Retry")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaylistMissingState(onBack: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = "Playlist session expired",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = onBack, shape = RoundedCornerShape(14.dp)) {
+                Text("Go back")
             }
         }
     }

@@ -6,6 +6,7 @@ import com.videodownloader.app.data.model.DownloadItem
 import com.videodownloader.app.data.model.DownloadStatus
 import com.videodownloader.app.data.model.RequestHeaders
 import com.videodownloader.app.data.model.SponsorBlockStatus
+import com.videodownloader.app.data.model.StreamProgressInfo
 import com.videodownloader.app.data.model.StreamSelection
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -31,8 +32,16 @@ class DownloadRepository(private val dao: DownloadDao) {
 
     suspend fun upsert(item: DownloadItem) = dao.upsert(item.toEntity())
 
-    suspend fun updateProgress(id: String, progress: Int, speed: Long, eta: Long?) =
-        dao.updateProgress(id, progress, speed, eta)
+    suspend fun updateProgress(
+        id: String,
+        progress: Int,
+        speed: Long,
+        eta: Long?,
+        streamProgress: List<StreamProgressInfo> = emptyList(),
+    ) = dao.updateProgress(id, progress, speed, eta, json.encodeToString(streamProgress))
+
+    suspend fun updateSaveProgress(id: String, progress: Int) =
+        dao.updateSaveProgress(id, progress)
 
     suspend fun updateStatus(id: String, status: DownloadStatus) = dao.updateStatus(id, status)
 
@@ -72,6 +81,7 @@ class DownloadRepository(private val dao: DownloadDao) {
         isSkipped = isSkipped,
         skipReason = skipReason,
         sponsorBlockStatus = sponsorBlockStatus,
+        streamProgressJson = json.encodeToString(streamProgress),
     )
 
     private fun DownloadItemEntity.toDomain() = DownloadItem(
@@ -85,6 +95,7 @@ class DownloadRepository(private val dao: DownloadDao) {
         progressPercent = progressPercent,
         speedBytesPerSec = speedBytesPerSec,
         etaSeconds = etaSeconds,
+        streamProgress = runCatching { json.decodeFromString<List<StreamProgressInfo>>(streamProgressJson) }.getOrDefault(emptyList()),
         finalSizeBytes = finalSizeBytes,
         outputUri = outputUri,
         displayName = displayName,

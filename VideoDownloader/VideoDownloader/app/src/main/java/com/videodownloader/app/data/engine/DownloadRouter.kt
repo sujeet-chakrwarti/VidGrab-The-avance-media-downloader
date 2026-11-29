@@ -16,6 +16,7 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 sealed class RouteResult {
@@ -169,6 +170,100 @@ class DownloadRouter(
         private const val N3U8_PARSE_TIMEOUT_MS = 30_000L
         private const val NEWPIPE_PARSE_TIMEOUT_MS = 20_000L
         private const val YTDLP_PARSE_TIMEOUT_MS = 60_000L
+
+        fun expandStreamsForSelection(selection: StreamSelection): List<StreamFormat> {
+            val list = mutableListOf<StreamFormat>()
+            if (selection.mix?.isSynthesized == true) {
+                val mix = selection.mix
+                val idStr = mix.id.removePrefix("synth_")
+                val parts = if (idStr.contains(":::")) idStr.split(":::") else if (idStr.contains("+")) idStr.split("+") else idStr.split("_")
+                val videoId = parts.getOrNull(0) ?: ""
+                val audioId = parts.getOrNull(1) ?: ""
+
+                val urlParts = if (mix.directUrl.contains(":::")) mix.directUrl.split(":::") else emptyList()
+                val videoUrl = urlParts.getOrNull(0) ?: ""
+                val audioUrl = urlParts.getOrNull(1) ?: ""
+                val videoContainer = urlParts.getOrNull(2) ?: if (mix.container == "mp4") "mp4" else "webm"
+                val audioContainer = urlParts.getOrNull(3) ?: if (mix.container == "mp4") "m4a" else "webm"
+                val vCodec = mix.codec.substringBefore('/').trim().ifBlank { "H.264" }
+                val aCodec = mix.codec.substringAfter('/', "").trim().ifBlank { if (audioContainer == "webm") "Opus" else "AAC" }
+
+                if (videoId.isNotEmpty()) {
+                    list.add(
+                        mix.copy(
+                            id = videoId,
+                            directUrl = videoUrl,
+                            codec = vCodec,
+                            container = videoContainer,
+                            estimatedSizeBytes = mix.estimatedSizeBytes?.let { (it * 0.85).toLong() },
+                            isSynthesized = false,
+                            kind = StreamKind.VIDEO_ONLY,
+                        )
+                    )
+                }
+                if (audioId.isNotEmpty()) {
+                    list.add(
+                        mix.copy(
+                            id = audioId,
+                            directUrl = audioUrl,
+                            qualityLabel = if (mix.bitrateBps in 1L..512_000L) "${mix.bitrateBps / 1000L} kbps" else "Audio",
+                            codec = aCodec,
+                            container = audioContainer,
+                            estimatedSizeBytes = mix.estimatedSizeBytes?.let { (it * 0.15).toLong().coerceAtLeast(1L) },
+                            isSynthesized = false,
+                            kind = StreamKind.AUDIO_ONLY,
+                        )
+                    )
+                }
+            } else {
+                selection.mix?.let { list.add(it) }
+            }
+            selection.video?.let { list.add(it) }
+            list.addAll(selection.audio)
+            return list
+        }
+
+        private fun formatStreamBarLabel(stream: StreamFormat, isAudioSlot: Boolean): String {
+            val prefix = if (isAudioSlot) "Audio" else "Video"
+            val qClean = stream.qualityLabel.replace(Regex("(?i)\\s*\\(auto-merged\\)"), "").trim()
+            val cont = stream.container.uppercase()
+            val codecShort = stream.codec.substringBefore('/').substringBefore(' ').trim()
+            val parts = buildList {
+                if (qClean.isNotBlank() && !qClean.equals(prefix, ignoreCase = true) && (!isAudioSlot || !qClean.endsWith("p"))) {
+                    add(qClean)
+                }
+                if (cont.isNotBlank()) add(cont)
+                if (codecShort.isNotBlank() && !codecShort.equals(cont, ignoreCase = true)) add(codecShort)
+            }
+            return if (parts.isEmpty()) prefix else "$prefix · ${parts.joinToString(" · ")}"
+        }
+
+        fun buildInitialStreamProgress(selection: StreamSelection): List<StreamProgressInfo> {
+            val streams = expandStreamsForSelection(selection)
+            if (streams.size < 2) return emptyList()
+            val vid = streams.firstOrNull { it.kind != StreamKind.AUDIO_ONLY }
+            val auds = streams.filter { it.kind == StreamKind.AUDIO_ONLY }
+            return if (vid != null && auds.isNotEmpty()) {
+                val vidBar = StreamProgressInfo(
+                    label = formatStreamBarLabel(vid, isAudioSlot = false),
+                    totalBytes = vid.estimatedSizeBytes,
+                )
+                val audLabel = if (auds.size > 1) "Audio · ${auds.size} tracks" else formatStreamBarLabel(auds.first(), isAudioSlot = true)
+                val audTotal = auds.mapNotNull { it.estimatedSizeBytes }.sum().takeIf { it > 0L }
+                val audBar = StreamProgressInfo(
+                    label = audLabel,
+                    totalBytes = audTotal,
+                )
+                listOf(vidBar, audBar)
+            } else {
+                streams.take(2).map { st ->
+                    StreamProgressInfo(
+                        label = formatStreamBarLabel(st, isAudioSlot = st.kind == StreamKind.AUDIO_ONLY),
+                        totalBytes = st.estimatedSizeBytes,
+                    )
+                }
+            }
+        }
 
         fun isTransientFailure(rawMessage: String): Boolean {
             val m = rawMessage.lowercase()
@@ -530,12 +625,13 @@ class DownloadRouter(
         outputDir: String,
         onSelectionUpdated: suspend (StreamSelection, String) -> Unit,
         onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+        onStreamProgress: ((List<StreamProgressInfo>) -> Unit)? = null,
         onMerging: (() -> Unit)? = null,
     ): DownloadOutcome {
         var activeSelection = item.selection
         var activeContainer = item.outputContainer
 
-        // 1. Resolve playlist placeholder at download time (§2.5)
+        // 1. Resolve playlist placeholder at download time (§2.5; ignores NewPipe; .m3u8/.mpd uses N_m3u8DL-RE -> yt-dlp)
         if (activeSelection.mix?.id == PLAYLIST_CHOICE_STREAM_ID) {
             val choice = runCatching {
                 json.decodeFromString<PlaylistQualityChoice>(activeSelection.mix!!.directUrl)
@@ -544,30 +640,54 @@ class DownloadRouter(
             var fetched = PlaylistStreamCache.get(item.sourceUrl)
             if (fetched == null) {
                 var lastErr: RouteResult = RouteResult.ExtractorError("yt-dlp failed")
-                for (attempt in 1..3) {
-                    lastErr = try {
-                        withTimeout(YTDLP_PARSE_TIMEOUT_MS) {
-                            ytDlpEngine.extract(item.sourceUrl, item.headers)
+                if (PlaylistEngine.containsHlsOrDash(item.sourceUrl)) {
+                    val n3Res = try {
+                        withTimeout(N3U8_PARSE_TIMEOUT_MS) {
+                            n3u8Engine.probeManifest(item.sourceUrl, item.headers)
                         }
                     } catch (e: Exception) {
                         classifyException(e)
                     }
-                    if (lastErr is RouteResult.Fetched && lastErr.hasStreams()) {
-                        val raw = lastErr.result.reportedStreamCount
+                    if (n3Res is RouteResult.Fetched && n3Res.hasStreams()) {
+                        val raw = n3Res.result.reportedStreamCount
                         val synth = synthesizeMixStreams(
-                            lastErr.result.videoOnlyStreams,
-                            lastErr.result.audioOnlyStreams,
-                            lastErr.result.mixStreams,
+                            n3Res.result.videoOnlyStreams,
+                            n3Res.result.audioOnlyStreams,
+                            n3Res.result.mixStreams,
                             multiAudioEnabled = settings.multiAudioTrackEnabled,
                         )
-                        fetched = lastErr.result.copy(mixStreams = synth, rawStreamCount = raw)
+                        fetched = n3Res.result.copy(mixStreams = synth, rawStreamCount = raw)
                         PlaylistStreamCache.put(item.sourceUrl, fetched!!)
-                        break
+                    } else if (n3Res is RouteResult.PermanentError) {
+                        return DownloadOutcome.Skipped("Video unavailable")
                     }
-                    if (lastErr is RouteResult.PermanentError || lastErr is RouteResult.EmptyFormatList || lastErr is RouteResult.NoInternet) {
-                        break
+                }
+                if (fetched == null) {
+                    for (attempt in 1..3) {
+                        lastErr = try {
+                            withTimeout(YTDLP_PARSE_TIMEOUT_MS) {
+                                ytDlpEngine.extract(item.sourceUrl, item.headers)
+                            }
+                        } catch (e: Exception) {
+                            classifyException(e)
+                        }
+                        if (lastErr is RouteResult.Fetched && lastErr.hasStreams()) {
+                            val raw = lastErr.result.reportedStreamCount
+                            val synth = synthesizeMixStreams(
+                                lastErr.result.videoOnlyStreams,
+                                lastErr.result.audioOnlyStreams,
+                                lastErr.result.mixStreams,
+                                multiAudioEnabled = settings.multiAudioTrackEnabled,
+                            )
+                            fetched = lastErr.result.copy(mixStreams = synth, rawStreamCount = raw)
+                            PlaylistStreamCache.put(item.sourceUrl, fetched!!)
+                            break
+                        }
+                        if (lastErr is RouteResult.PermanentError || lastErr is RouteResult.EmptyFormatList || lastErr is RouteResult.NoInternet) {
+                            break
+                        }
+                        if (attempt < 3) delay(if (attempt == 1) 2000L else 5000L)
                     }
-                    if (attempt < 3) delay(if (attempt == 1) 2000L else 5000L)
                 }
                 if (fetched == null) {
                     return if (lastErr is RouteResult.PermanentError) {
@@ -579,11 +699,12 @@ class DownloadRouter(
                 }
             }
 
-            val matched = PlaylistEngine.matchQualityToStreams(
+            val resolved = PlaylistEngine.resolveEffectiveSelection(
                 choice = choice,
                 result = fetched!!,
                 multiAudioEnabled = settings.multiAudioTrackEnabled,
-            ) ?: return DownloadOutcome.Skipped("${choice.displayLabel} not available")
+            )
+            val matched = resolved.selection ?: return DownloadOutcome.Skipped("${choice.displayLabel} not available")
 
             activeSelection = matched.copy(
                 includeChapters = item.selection.includeChapters,
@@ -633,6 +754,7 @@ class DownloadRouter(
             outputDir = outputDir,
             threadCount = settings.threadCount,
             onProgress = onProgress,
+            onStreamProgress = onStreamProgress,
             onMerging = onMerging,
         )
 
@@ -668,6 +790,7 @@ class DownloadRouter(
                         outputDir = outputDir,
                         threadCount = settings.threadCount,
                         onProgress = onProgress,
+                        onStreamProgress = onStreamProgress,
                         onMerging = onMerging,
                     )
                 }
@@ -824,70 +947,127 @@ class DownloadRouter(
         outputDir: String,
         threadCount: Int,
         onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+        onStreamProgress: ((List<StreamProgressInfo>) -> Unit)? = null,
         onMerging: (() -> Unit)? = null,
     ): DownloadOutcome = coroutineScope {
-        val streamsToFetch = mutableListOf<StreamFormat>()
-
-        if (selection.mix?.isSynthesized == true) {
-            val mix = selection.mix
-            val idStr = mix.id.removePrefix("synth_")
-            val parts = if (idStr.contains(":::")) idStr.split(":::") else if (idStr.contains("+")) idStr.split("+") else idStr.split("_")
-            val videoId = parts.getOrNull(0) ?: ""
-            val audioId = parts.getOrNull(1) ?: ""
-
-            val urlParts = if (mix.directUrl.contains(":::")) mix.directUrl.split(":::") else emptyList()
-            val videoUrl = urlParts.getOrNull(0) ?: ""
-            val audioUrl = urlParts.getOrNull(1) ?: ""
-            val videoContainer = urlParts.getOrNull(2) ?: if (mix.container == "mp4") "mp4" else "webm"
-            val audioContainer = urlParts.getOrNull(3) ?: if (mix.container == "mp4") "m4a" else "webm"
-
-            if (videoId.isNotEmpty()) {
-                streamsToFetch.add(
-                    mix.copy(
-                        id = videoId,
-                        directUrl = videoUrl,
-                        container = videoContainer,
-                        isSynthesized = false,
-                        kind = StreamKind.VIDEO_ONLY
-                    )
-                )
-            }
-            if (audioId.isNotEmpty()) {
-                streamsToFetch.add(
-                    mix.copy(
-                        id = audioId,
-                        directUrl = audioUrl,
-                        container = audioContainer,
-                        isSynthesized = false,
-                        kind = StreamKind.AUDIO_ONLY
-                    )
-                )
-            }
-        } else {
-            selection.mix?.let { streamsToFetch.add(it) }
-        }
-
-        selection.video?.let { streamsToFetch.add(it) }
-        streamsToFetch.addAll(selection.audio)
+        val streamsToFetch = expandStreamsForSelection(selection)
 
         if (streamsToFetch.isEmpty()) {
             return@coroutineScope DownloadOutcome.Failure("No stream selected")
         }
 
-        val deferredParts = streamsToFetch.map { stream ->
+        val initialBars = buildInitialStreamProgress(selection)
+        if (initialBars.isNotEmpty()) {
+            onStreamProgress?.invoke(initialBars)
+        }
+
+        val streamCount = streamsToFetch.size
+        val partPct = IntArray(streamCount)
+        val partSpeed = LongArray(streamCount)
+        val partDone = BooleanArray(streamCount)
+        val partEta = arrayOfNulls<Long>(streamCount)
+        val progressLock = Any()
+
+        fun emitAggregatedProgress() {
+            val weights = DoubleArray(streamCount) { idx ->
+                val est = streamsToFetch[idx].estimatedSizeBytes
+                when {
+                    est != null && est > 0L -> est.toDouble()
+                    streamsToFetch[idx].kind == StreamKind.AUDIO_ONLY -> 15.0
+                    else -> 85.0
+                }
+            }
+            val totalWeight = weights.sum().coerceAtLeast(1.0)
+            var weightedPct = 0.0
+            for (i in 0 until streamCount) {
+                weightedPct += weights[i] * partPct[i]
+            }
+            val aggPct = (weightedPct / totalWeight).roundToInt().coerceIn(0, 100)
+            val aggSpeed = partSpeed.indices.sumOf { i -> if (partDone[i]) 0L else partSpeed[i] }
+            val aggEta = partEta.indices.mapNotNull { i -> if (partDone[i]) null else partEta[i] }.maxOrNull()
+
+            if (streamCount >= 2) {
+                val vidIdx = streamsToFetch.indexOfFirst { it.kind != StreamKind.AUDIO_ONLY }
+                val audIndices = streamsToFetch.indices.filter { streamsToFetch[it].kind == StreamKind.AUDIO_ONLY }
+                val barList = if (vidIdx >= 0 && audIndices.isNotEmpty()) {
+                    val vStream = streamsToFetch[vidIdx]
+                    val vidBar = StreamProgressInfo(
+                        label = formatStreamBarLabel(vStream, isAudioSlot = false),
+                        progressPercent = partPct[vidIdx],
+                        speedBytesPerSec = if (partDone[vidIdx]) 0L else partSpeed[vidIdx],
+                        totalBytes = vStream.estimatedSizeBytes,
+                        isCompleted = partDone[vidIdx],
+                    )
+                    val firstAud = streamsToFetch[audIndices.first()]
+                    val audPct = if (audIndices.size == 1) partPct[audIndices.first()] else audIndices.sumOf { partPct[it] } / audIndices.size
+                    val audSpeed = audIndices.sumOf { i -> if (partDone[i]) 0L else partSpeed[i] }
+                    val audDone = audIndices.all { partDone[it] }
+                    val audTotalEst = audIndices.mapNotNull { streamsToFetch[it].estimatedSizeBytes }.sum().takeIf { it > 0L }
+                    val audLabel = if (audIndices.size > 1) {
+                        "Audio · ${audIndices.size} tracks"
+                    } else {
+                        formatStreamBarLabel(firstAud, isAudioSlot = true)
+                    }
+                    val audBar = StreamProgressInfo(
+                        label = audLabel,
+                        progressPercent = audPct,
+                        speedBytesPerSec = audSpeed,
+                        totalBytes = audTotalEst,
+                        isCompleted = audDone,
+                    )
+                    listOf(vidBar, audBar)
+                } else {
+                    streamsToFetch.take(2).mapIndexed { i, st ->
+                        StreamProgressInfo(
+                            label = formatStreamBarLabel(st, isAudioSlot = st.kind == StreamKind.AUDIO_ONLY),
+                            progressPercent = partPct[i],
+                            speedBytesPerSec = if (partDone[i]) 0L else partSpeed[i],
+                            totalBytes = st.estimatedSizeBytes,
+                            isCompleted = partDone[i],
+                        )
+                    }
+                }
+                onStreamProgress?.invoke(barList)
+            } else {
+                onStreamProgress?.invoke(emptyList())
+            }
+            onProgress(aggPct, aggSpeed, aggEta)
+        }
+
+        val deferredParts = streamsToFetch.mapIndexed { idx, stream ->
             async {
-                if (stream.isAdaptiveManifest) {
-                    n3u8Engine.download(stream, headers, outputDir, threadCount, onProgress)
+                val streamProgressCb: (Int, Long, Long?) -> Unit = { pct, spd, eta ->
+                    synchronized(progressLock) {
+                        if (!partDone[idx]) {
+                            partPct[idx] = pct.coerceIn(0, 100)
+                            partSpeed[idx] = spd.coerceAtLeast(0L)
+                            partEta[idx] = eta
+                            emitAggregatedProgress()
+                        }
+                    }
+                }
+                val result = if (stream.isAdaptiveManifest) {
+                    n3u8Engine.download(stream, headers, outputDir, threadCount, streamProgressCb)
                 } else if (stream.directUrl.isNotEmpty() && stream.id.startsWith("np_")) {
                     // Try yt-dlp direct downloader first per §2.1, falling back to NewPipeEngine HTTP chunker if unavailable
-                    val ytRes = ytDlpEngine.downloadDirect(downloadId, stream, headers, outputDir, threadCount, onProgress)
+                    val ytRes = ytDlpEngine.downloadDirect(downloadId, stream, headers, outputDir, threadCount, streamProgressCb)
                     if (ytRes is EngineDownloadResult.Success) ytRes
-                    else newPipeEngine.download(downloadId, stream, headers, outputDir, threadCount, onProgress)
+                    else newPipeEngine.download(downloadId, stream, headers, outputDir, threadCount, streamProgressCb)
                 } else if (stream.directUrl.isNotEmpty()) {
-                    newPipeEngine.download(downloadId, stream, headers, outputDir, threadCount, onProgress)
+                    newPipeEngine.download(downloadId, stream, headers, outputDir, threadCount, streamProgressCb)
                 } else {
-                    ytDlpEngine.download(downloadId, stream, headers, outputDir, threadCount, onProgress)
+                    ytDlpEngine.download(downloadId, stream, headers, outputDir, threadCount, streamProgressCb)
                 }
+                if (result is EngineDownloadResult.Success) {
+                    synchronized(progressLock) {
+                        partPct[idx] = 100
+                        partSpeed[idx] = 0L
+                        partEta[idx] = 0L
+                        partDone[idx] = true
+                        emitAggregatedProgress()
+                    }
+                }
+                result
             }
         }
 

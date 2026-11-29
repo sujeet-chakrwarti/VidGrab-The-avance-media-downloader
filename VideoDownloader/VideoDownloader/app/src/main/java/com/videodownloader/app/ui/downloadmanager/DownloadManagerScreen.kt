@@ -463,7 +463,17 @@ private fun DownloadRowCard(
 
                 if (item.isInActiveGroup()) {
                     Spacer(Modifier.height(8.dp))
-                    DownloadProgressBar(item = item)
+                    if (item.streamProgress.size >= 2 &&
+                        item.status != DownloadStatus.SAVING &&
+                        item.status != DownloadStatus.QUEUED
+                    ) {
+                        DualStreamProgressBars(
+                            streams = item.streamProgress,
+                            isPaused = item.status == DownloadStatus.PAUSED,
+                        )
+                    } else {
+                        DownloadProgressBar(item = item)
+                    }
                 }
             }
 
@@ -546,6 +556,66 @@ private fun DownloadRowCard(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DualStreamProgressBars(
+    streams: List<com.videodownloader.app.data.model.StreamProgressInfo>,
+    isPaused: Boolean,
+) {
+    val trackShape = RoundedCornerShape(2.dp)
+    val gradient = LocalActionGradient.current
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        streams.forEach { bar ->
+            val pct = bar.progressPercent.coerceIn(0, 100)
+            val fraction = (pct / 100f).coerceIn(0f, 1f)
+            val sizeSuffix = bar.totalBytes?.takeIf { it > 0L }?.let { " · ${formatBytes(it)}" }.orEmpty()
+            val metricText = when {
+                bar.isCompleted -> "Done$sizeSuffix"
+                isPaused -> "Paused · $pct%$sizeSuffix"
+                else -> "$pct% · ${formatSpeed(bar.speedBytesPerSec)}$sizeSuffix"
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = bar.label,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    )
+                    Text(
+                        text = metricText,
+                        style = MaterialTheme.typography.labelSmall.tabular(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(trackShape)
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fraction)
+                            .fillMaxHeight()
+                            .let { mod ->
+                                if (isPaused) mod.background(MaterialTheme.colorScheme.outline)
+                                else mod.background(gradient)
+                            },
+                    )
                 }
             }
         }

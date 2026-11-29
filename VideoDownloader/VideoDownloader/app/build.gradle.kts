@@ -16,9 +16,8 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
-        // Force arm64-v8a only: N_m3u8DL-RE and FFmpeg only ship arm64 binaries.
-        // x86_64 emulators use ARM translation which works fine.
-        ndk { abiFilters += "arm64-v8a" }
+        // Ship arm64-v8a (full binary suite for real devices) and x86_64 (native yt-dlp/ffmpeg on emulators).
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         vectorDrawables { useSupportLibrary = true }
     }
 

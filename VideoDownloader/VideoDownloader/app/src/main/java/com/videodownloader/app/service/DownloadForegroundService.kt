@@ -14,6 +14,7 @@ import com.videodownloader.app.data.model.AppSettings
 import com.videodownloader.app.data.model.DownloadItem
 import com.videodownloader.app.data.model.DownloadStatus
 import com.videodownloader.app.data.model.SponsorBlockStatus
+import com.videodownloader.app.data.model.StreamProgressInfo
 import com.videodownloader.app.data.notification.CHANNEL_DOWNLOAD_PROGRESS
 import com.videodownloader.app.data.notification.DownloadNotificationManager
 import com.videodownloader.app.data.storage.StoragePublisher
@@ -204,7 +205,12 @@ class DownloadForegroundService : Service() {
                 existingStaged
             } else {
                 // Step 1: Stage — download and optional remux into staging/{downloadId}
-                currentItem = currentItem.copy(status = DownloadStatus.ACTIVE, errorMessage = null)
+                var currentStreamProgress = com.videodownloader.app.data.engine.DownloadRouter.buildInitialStreamProgress(currentItem.selection)
+                currentItem = currentItem.copy(
+                    status = DownloadStatus.ACTIVE,
+                    errorMessage = null,
+                    streamProgress = currentStreamProgress,
+                )
                 app.downloadRepository.upsert(currentItem)
                 notifications.updateProgress(currentItem)
 
@@ -214,23 +220,39 @@ class DownloadForegroundService : Service() {
                     settings = appSettings,
                     outputDir = stagingDir.absolutePath,
                     onSelectionUpdated = { newSelection, newContainer ->
-                        currentItem = currentItem.copy(selection = newSelection, outputContainer = newContainer)
+                        currentStreamProgress = com.videodownloader.app.data.engine.DownloadRouter.buildInitialStreamProgress(newSelection)
+                        currentItem = currentItem.copy(
+                            selection = newSelection,
+                            outputContainer = newContainer,
+                            streamProgress = currentStreamProgress,
+                        )
                         app.downloadRepository.upsert(currentItem)
+                    },
+                    onStreamProgress = { streams ->
+                        currentStreamProgress = streams
                     },
                     onProgress = { percent, speed, eta ->
                         if (!isFinished.get() && activeJobs.containsKey(currentItem.id)) {
                             val now = System.currentTimeMillis()
                             if (percent == 100 || now - lastProgressTime >= 250) {
                                 lastProgressTime = now
+                                val snapshotStreams = currentStreamProgress
                                 val updated = currentItem.copy(
                                     status = DownloadStatus.ACTIVE,
                                     progressPercent = percent,
                                     speedBytesPerSec = speed,
                                     etaSeconds = eta,
+                                    streamProgress = snapshotStreams,
                                 )
                                 scope.launch {
                                     if (!isFinished.get() && activeJobs.containsKey(currentItem.id)) {
-                                        app.downloadRepository.updateProgress(currentItem.id, percent, speed, eta)
+                                        app.downloadRepository.updateProgress(
+                                            currentItem.id,
+                                            percent,
+                                            speed,
+                                            eta,
+                                            snapshotStreams,
+                                        )
                                         notifications.updateProgress(updated)
                                     }
                                 }
@@ -240,7 +262,13 @@ class DownloadForegroundService : Service() {
                     onMerging = {
                         if (!isFinished.get() && activeJobs.containsKey(currentItem.id)) {
                             scope.launch {
-                                currentItem = currentItem.copy(status = DownloadStatus.MERGING, speedBytesPerSec = 0L)
+                                val doneStreams = currentStreamProgress.map { it.copy(progressPercent = 100, speedBytesPerSec = 0L, isCompleted = true) }
+                                currentItem = currentItem.copy(
+                                    status = DownloadStatus.MERGING,
+                                    speedBytesPerSec = 0L,
+                                    progressPercent = 100,
+                                    streamProgress = doneStreams,
+                                )
                                 app.downloadRepository.upsert(currentItem)
                                 notifications.updateProgress(currentItem)
                             }
@@ -306,7 +334,7 @@ class DownloadForegroundService : Service() {
                         lastSavePct = pct
                         scope.launch {
                             val savingItem = currentItem.copy(status = DownloadStatus.SAVING, progressPercent = pct)
-                            app.downloadRepository.updateProgress(currentItem.id, pct, 0L, null)
+                            app.downloadRepository.updateSaveProgress(currentItem.id, pct)
                             notifications.updateProgress(savingItem)
                         }
                     }

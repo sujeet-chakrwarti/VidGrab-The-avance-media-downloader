@@ -12,10 +12,14 @@ data class FetchResultsUiState(
     val selection: StreamSelection = StreamSelection(),
     val multiAudioEnabled: Boolean = false,
     val startWithAudioExpanded: Boolean = false,
+    val startWithVideoExpanded: Boolean = false,
     val playlistSessionId: String? = null,
     val playlistEntryId: String? = null,
     val replaceDownloadId: String? = null,
     val playlistTitle: String? = null,
+    val playlistVideoIndex: Int = 0,
+    val playlistTotalCount: Int = 0,
+    val playlistFallbackNotice: String? = null,
 )
 
 class FetchResultsViewModel : ViewModel() {
@@ -28,17 +32,44 @@ class FetchResultsViewModel : ViewModel() {
         val fromAudio = handoff.initialTab == "AUDIO"
         val preId = handoff.preselectedStreamId
 
-        val initialSelection = if (fromAudio) {
-            val chosenAudio = res.audioOnlyStreams.firstOrNull { it.id == preId }
-                ?: res.audioOnlyStreams.firstOrNull()
-            StreamSelection(
-                mix = null,
-                audio = listOfNotNull(chosenAudio),
-            )
+        val matchedVideoOnly = if (!fromAudio && !preId.isNullOrBlank()) {
+            res.videoOnlyStreams.firstOrNull { it.id == preId }
         } else {
-            val chosenMix = res.mixStreams.firstOrNull { it.id == preId }
-                ?: res.mixStreams.firstOrNull()
-            StreamSelection(mix = chosenMix)
+            null
+        }
+        val matchedMix = if (!fromAudio && matchedVideoOnly == null) {
+            res.mixStreams.firstOrNull { it.id == preId } ?: res.mixStreams.firstOrNull()
+        } else {
+            null
+        }
+
+        val initialSelection = when {
+            fromAudio -> {
+                val chosenAudio = res.audioOnlyStreams.firstOrNull { it.id == preId }
+                    ?: res.audioOnlyStreams.firstOrNull()
+                StreamSelection(
+                    mix = null,
+                    audio = listOfNotNull(chosenAudio),
+                )
+            }
+            matchedVideoOnly != null -> {
+                StreamSelection(
+                    mix = null,
+                    video = matchedVideoOnly,
+                    audio = listOfNotNull(res.audioOnlyStreams.firstOrNull()),
+                )
+            }
+            matchedMix != null -> {
+                StreamSelection(mix = matchedMix)
+            }
+            res.videoOnlyStreams.isNotEmpty() -> {
+                StreamSelection(
+                    mix = null,
+                    video = res.videoOnlyStreams.first(),
+                    audio = listOfNotNull(res.audioOnlyStreams.firstOrNull()),
+                )
+            }
+            else -> StreamSelection()
         }
 
         _uiState.value = FetchResultsUiState(
@@ -46,10 +77,14 @@ class FetchResultsViewModel : ViewModel() {
             selection = initialSelection,
             multiAudioEnabled = multiAudioEnabled,
             startWithAudioExpanded = fromAudio,
+            startWithVideoExpanded = matchedVideoOnly != null || (matchedMix == null && res.videoOnlyStreams.isNotEmpty()),
             playlistSessionId = handoff.playlistSessionId,
             playlistEntryId = handoff.playlistEntryId,
             replaceDownloadId = handoff.replaceDownloadId,
             playlistTitle = handoff.playlistTitle,
+            playlistVideoIndex = handoff.playlistVideoIndex,
+            playlistTotalCount = handoff.playlistTotalCount,
+            playlistFallbackNotice = handoff.playlistFallbackNotice,
         )
     }
 

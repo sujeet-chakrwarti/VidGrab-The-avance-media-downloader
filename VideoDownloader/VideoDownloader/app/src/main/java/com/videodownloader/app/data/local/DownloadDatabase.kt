@@ -38,6 +38,7 @@ data class DownloadItemEntity(
     val isSkipped: Boolean = false,
     val skipReason: String? = null,
     val sponsorBlockStatus: SponsorBlockStatus = SponsorBlockStatus.NONE,
+    val streamProgressJson: String = "[]",
 )
 
 class Converters {
@@ -73,8 +74,11 @@ interface DownloadDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(item: DownloadItemEntity)
 
-    @Query("UPDATE download_items SET progressPercent = :progress, speedBytesPerSec = :speed, etaSeconds = :eta WHERE id = :id AND (status = 'ACTIVE' OR status = 'SAVING')")
-    suspend fun updateProgress(id: String, progress: Int, speed: Long, eta: Long?)
+    @Query("UPDATE download_items SET progressPercent = :progress, speedBytesPerSec = :speed, etaSeconds = :eta, streamProgressJson = :streamProgressJson WHERE id = :id AND (status = 'ACTIVE' OR status = 'SAVING')")
+    suspend fun updateProgress(id: String, progress: Int, speed: Long, eta: Long?, streamProgressJson: String)
+
+    @Query("UPDATE download_items SET progressPercent = :progress, speedBytesPerSec = 0, etaSeconds = null WHERE id = :id AND status = 'SAVING'")
+    suspend fun updateSaveProgress(id: String, progress: Int)
 
     @Query("DELETE FROM download_items WHERE id = :id")
     suspend fun delete(id: String)
@@ -102,7 +106,7 @@ interface DownloadDao {
 
 @Database(
     entities = [DownloadItemEntity::class, CapturedVideo::class],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 @TypeConverters(Converters::class, CaptureKindConverter::class)

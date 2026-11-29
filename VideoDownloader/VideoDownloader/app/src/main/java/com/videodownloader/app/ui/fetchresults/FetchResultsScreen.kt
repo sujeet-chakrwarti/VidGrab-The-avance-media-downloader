@@ -96,8 +96,8 @@ fun FetchResultsScreen(
         return
     }
 
-    var mixExpanded by rememberSaveable { mutableStateOf(!state.startWithAudioExpanded) }
-    var videoExpanded by rememberSaveable { mutableStateOf(false) }
+    var mixExpanded by rememberSaveable { mutableStateOf(!state.startWithAudioExpanded && !state.startWithVideoExpanded) }
+    var videoExpanded by rememberSaveable { mutableStateOf(state.startWithVideoExpanded) }
     var audioExpanded by rememberSaveable { mutableStateOf(state.startWithAudioExpanded) }
     var subsExpanded by rememberSaveable { mutableStateOf(false) }
 
@@ -205,7 +205,14 @@ fun FetchResultsScreen(
                                 .weight(0.4f)
                                 .padding(bottom = 100.dp)
                         ) {
-                            PreviewHeaderCard(result = result, sourceLabel = sourceLabel, isLandscape = true)
+                            PreviewHeaderCard(
+                                result = result,
+                                sourceLabel = sourceLabel,
+                                isLandscape = true,
+                                playlistVideoIndex = state.playlistVideoIndex,
+                                playlistTotalCount = state.playlistTotalCount,
+                            )
+                            PlaylistFallbackBanner(state.playlistFallbackNotice)
                         }
                         LazyColumn(
                             modifier = Modifier.weight(0.6f),
@@ -248,7 +255,18 @@ fun FetchResultsScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         item {
-                            PreviewHeaderCard(result = result, sourceLabel = sourceLabel, isLandscape = false)
+                            PreviewHeaderCard(
+                                result = result,
+                                sourceLabel = sourceLabel,
+                                isLandscape = false,
+                                playlistVideoIndex = state.playlistVideoIndex,
+                                playlistTotalCount = state.playlistTotalCount,
+                            )
+                        }
+                        if (!state.playlistFallbackNotice.isNullOrBlank()) {
+                            item {
+                                PlaylistFallbackBanner(state.playlistFallbackNotice)
+                            }
                         }
                         fetchBlocksItems(
                             result = result,
@@ -352,6 +370,7 @@ fun FetchResultsScreen(
                                 val entryId = state.playlistEntryId
                                 if (ps != null && entryId != null) {
                                     ps.perVideoOverrides[entryId] = state.selection
+                                    ps.excludedEntryIds.remove(entryId)
                                 }
                                 runCatching {
                                     val flag = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
@@ -645,10 +664,34 @@ private fun androidx.compose.foundation.lazy.LazyListScope.fetchBlocksItems(
 }
 
 @Composable
+private fun PlaylistFallbackBanner(notice: String?) {
+    if (notice.isNullOrBlank()) return
+    val isDark = com.videodownloader.app.ui.theme.LocalIsDarkTheme.current
+    val fill = if (isDark) Color(0xFF13264A) else Color(0xFFEAF2FF)
+    val border = if (isDark) Color(0xFF60A5FA) else Color(0xFF3B82F6)
+    val textColor = if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = fill,
+        border = BorderStroke(1.dp, border),
+    ) {
+        Text(
+            text = notice,
+            style = MaterialTheme.typography.bodyMedium,
+            color = textColor,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+        )
+    }
+}
+
+@Composable
 private fun PreviewHeaderCard(
     result: FetchResult,
     sourceLabel: String,
     isLandscape: Boolean,
+    playlistVideoIndex: Int = 0,
+    playlistTotalCount: Int = 0,
 ) {
     val chips = LocalChipPalette.current
     Surface(
@@ -674,11 +717,19 @@ private fun PreviewHeaderCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(6.dp))
-                PillChip(
-                    text = sourceLabel,
-                    backgroundColor = chips.neutralFill,
-                    contentColor = chips.neutralText,
-                )
+                if (playlistVideoIndex > 0 && playlistTotalCount > 0) {
+                    Text(
+                        text = "Video $playlistVideoIndex of $playlistTotalCount",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    PillChip(
+                        text = sourceLabel,
+                        backgroundColor = chips.neutralFill,
+                        contentColor = chips.neutralText,
+                    )
+                }
             }
         } else {
             Row(
@@ -703,11 +754,19 @@ private fun PreviewHeaderCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.height(6.dp))
-                    PillChip(
-                        text = sourceLabel,
-                        backgroundColor = chips.neutralFill,
-                        contentColor = chips.neutralText,
-                    )
+                    if (playlistVideoIndex > 0 && playlistTotalCount > 0) {
+                        Text(
+                            text = "Video $playlistVideoIndex of $playlistTotalCount",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        PillChip(
+                            text = sourceLabel,
+                            backgroundColor = chips.neutralFill,
+                            contentColor = chips.neutralText,
+                        )
+                    }
                 }
             }
         }

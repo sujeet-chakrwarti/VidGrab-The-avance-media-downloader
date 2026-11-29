@@ -75,7 +75,7 @@ class VideoDownloaderApp : Application() {
         registerNotificationChannels(this)
 
         database = Room.databaseBuilder(this, DownloadDatabase::class.java, "downloads.db")
-            .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
+            .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
             .fallbackToDestructiveMigration()
             .build()
         downloadRepository = DownloadRepository(database.downloadDao())
@@ -90,7 +90,7 @@ class VideoDownloaderApp : Application() {
         ytDlpEngine = YtDlpEngine(this)
         val n3u8Engine = N3u8DlEngine(this)
         val newPipeEngine = NewPipeEngine(this)
-        playlistEngine = PlaylistEngine(this, ytDlpEngine)
+        playlistEngine = PlaylistEngine(this, ytDlpEngine, n3u8Engine)
         downloadRouter = DownloadRouter(this, ytDlpEngine, n3u8Engine, FfmpegRemuxer(this), newPipeEngine)
 
         applicationScope.launch(Dispatchers.IO) {
@@ -164,6 +164,12 @@ class VideoDownloaderApp : Application() {
                 db.execSQL("ALTER TABLE download_items ADD COLUMN isSkipped INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE download_items ADD COLUMN skipReason TEXT")
                 db.execSQL("ALTER TABLE download_items ADD COLUMN sponsorBlockStatus TEXT NOT NULL DEFAULT 'NONE'")
+            }
+        }
+
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE download_items ADD COLUMN streamProgressJson TEXT NOT NULL DEFAULT '[]'")
             }
         }
     }

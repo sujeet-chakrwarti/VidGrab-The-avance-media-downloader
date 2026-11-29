@@ -29,7 +29,7 @@ class YtDlpEngine(private val appContext: Context) {
         if (!initialized) {
             try {
                 YoutubeDL.getInstance().init(appContext)
-                if (!FfmpegRemuxer.isX86Host()) {
+                if (!FfmpegRemuxer.isRunningTranslatedArm(appContext)) {
                     runCatching { FFmpeg.getInstance().init(appContext) }
                 }
                 initialized = true

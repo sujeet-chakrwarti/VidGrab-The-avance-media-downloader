@@ -78,6 +78,9 @@ data class FetchHandoff(
     val playlistEntryId: String? = null,
     val replaceDownloadId: String? = null,
     val playlistTitle: String? = null,
+    val playlistVideoIndex: Int = 0,
+    val playlistTotalCount: Int = 0,
+    val playlistFallbackNotice: String? = null,
 )
 
 const val PLAYLIST_CHOICE_STREAM_ID = "__playlist_choice__"

@@ -58,14 +58,12 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.videodownloader.app.data.browser.CaptureKind
 import com.videodownloader.app.data.browser.CapturedVideo
 import com.videodownloader.app.data.browser.MediaDetector
-import com.videodownloader.app.data.engine.PlaylistCheckResult
+import com.videodownloader.app.data.engine.PlaylistEngine
 import com.videodownloader.app.data.engine.PlaylistSessionState
 import com.videodownloader.app.data.engine.RouteResult
 import com.videodownloader.app.data.model.*
 import com.videodownloader.app.service.DownloadForegroundService
 import com.videodownloader.app.ui.components.rememberDownloadStarter
-import com.videodownloader.app.ui.playlist.PlaylistQueueHelper
-import com.videodownloader.app.ui.playlist.PlaylistSheet
 import com.videodownloader.app.ui.quickpopup.QuickDownloadSheet
 import com.videodownloader.app.ui.quickpopup.QuickTab
 import com.videodownloader.app.ui.quickpopup.SheetOrigin
@@ -103,12 +101,6 @@ fun BrowserScreen(
     var showNothingFoundSheet by remember { mutableStateOf(false) }
     var showVideosFoundSheet by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
-    var playlistSheetOpen by remember { mutableStateOf(false) }
-    var playlistIsChecking by remember { mutableStateOf(false) }
-    var playlistCheckResult by remember { mutableStateOf<PlaylistCheckResult?>(null) }
-    var playlistSession by remember { mutableStateOf<PlaylistSessionState?>(null) }
-    var playlistTargetUrl by remember { mutableStateOf("") }
-    var playlistRetry by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -208,14 +200,21 @@ fun BrowserScreen(
     }
 
     fun resolveForQuickSheet(entry: CapturedVideo?, pageUrl: String, forceCookies: Boolean = false, forceDirect: Boolean = false) {
+        val urlToFetch = entry?.url ?: pageUrl
+        val headers = if (entry != null) {
+            MediaDetector.buildRouterHeaders(entry, forceBrowserCookies = forceCookies)
+        } else {
+            RequestHeaders()
+        }
+        if (!forceDirect && PlaylistEngine.isPlaylistUrl(urlToFetch)) {
+            viewModel.closeQuickSheet()
+            val session = PlaylistSessionState.pending(urlToFetch, headers)
+            app.playlistSessions[session.id] = session
+            onNavigateToPlaylistFetchResults(session.id)
+            return
+        }
         viewModel.setQuickLoading(loading = true, retry = null)
         coroutineScope.launch {
-            val headers = if (entry != null) {
-                MediaDetector.buildRouterHeaders(entry, forceBrowserCookies = forceCookies)
-            } else {
-                RequestHeaders()
-            }
-            val urlToFetch = entry?.url ?: pageUrl
             when (val res = app.downloadRouter.fetch(
                 url = urlToFetch,
                 headers = headers,
@@ -227,26 +226,9 @@ fun BrowserScreen(
             )) {
                 is RouteResult.PlaylistDetected -> {
                     viewModel.closeQuickSheet()
-                    playlistTargetUrl = res.url
-                    playlistCheckResult = null
-                    playlistSession = null
-                    playlistIsChecking = true
-                    playlistRetry = null
-                    playlistSheetOpen = true
-                    val pCheck = app.playlistEngine.checkPlaylist(
-                        url = res.url,
-                        headers = headers,
-                        maxRetries = 2,
-                        onRetry = { a, m -> playlistRetry = a to m },
-                    )
-                    playlistCheckResult = pCheck
-                    if (pCheck is PlaylistCheckResult.Ready) {
-                        val s = PlaylistSessionState(info = pCheck.info, headers = headers)
-                        app.playlistSessions[s.id] = s
-                        playlistSession = s
-                    }
-                    playlistIsChecking = false
-                    playlistRetry = null
+                    val session = PlaylistSessionState.pending(res.url, headers)
+                    app.playlistSessions[session.id] = session
+                    onNavigateToPlaylistFetchResults(session.id)
                 }
                 is RouteResult.Fetched -> {
                     val resultWithHeaders = res.result.copy(headers = headers)
@@ -634,48 +616,6 @@ fun BrowserScreen(
                 showVideosFoundSheet = false
                 openQuickSheetForEntry(entry, fromList = true)
             }
-        )
-    }
-
-    if (playlistSheetOpen) {
-        val host = runCatching { Uri.parse(playlistTargetUrl).host.orEmpty() }.getOrDefault("")
-        PlaylistSheet(
-            origin = SheetOrigin.BROWSER,
-            sourceUrl = playlistTargetUrl,
-            sourceLabel = "from ${host.removePrefix("www.").ifBlank { "Web" }}",
-            isChecking = playlistIsChecking,
-            retryStatus = playlistRetry,
-            checkResult = playlistCheckResult,
-            session = playlistSession,
-            onDownload = { session, choice ->
-                playlistSheetOpen = false
-                coroutineScope.launch {
-                    val items = PlaylistQueueHelper.buildDownloadItemsFromSheet(session, choice)
-                    PlaylistQueueHelper.enqueueItems(app, items)
-                    val svcIntent = Intent(app, DownloadForegroundService::class.java).apply {
-                        action = DownloadForegroundService.ACTION_START_QUEUE
-                    }
-                    runCatching { androidx.core.content.ContextCompat.startForegroundService(app, svcIntent) }
-                    val res = snackbarHostState.showSnackbar(
-                        message = "${items.size} videos added to downloads",
-                        actionLabel = "View",
-                        duration = SnackbarDuration.Long,
-                    )
-                    if (res == SnackbarResult.ActionPerformed) {
-                        onNavigateToDownloads()
-                    }
-                }
-            },
-            onMoreOptions = { session ->
-                playlistSheetOpen = false
-                onNavigateToPlaylistFetchResults(session.id)
-            },
-            onRetry = { resolveForQuickSheet(null, playlistTargetUrl) },
-            onCheckUpdates = {
-                playlistSheetOpen = false
-                onNavigateToUpdates()
-            },
-            onDismiss = { playlistSheetOpen = false },
         )
     }
 
