@@ -9,11 +9,16 @@ import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -31,6 +36,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -51,9 +58,14 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.videodownloader.app.data.browser.CaptureKind
 import com.videodownloader.app.data.browser.CapturedVideo
 import com.videodownloader.app.data.browser.MediaDetector
+import com.videodownloader.app.data.engine.PlaylistCheckResult
+import com.videodownloader.app.data.engine.PlaylistSessionState
 import com.videodownloader.app.data.engine.RouteResult
 import com.videodownloader.app.data.model.*
+import com.videodownloader.app.service.DownloadForegroundService
 import com.videodownloader.app.ui.components.rememberDownloadStarter
+import com.videodownloader.app.ui.playlist.PlaylistQueueHelper
+import com.videodownloader.app.ui.playlist.PlaylistSheet
 import com.videodownloader.app.ui.quickpopup.QuickDownloadSheet
 import com.videodownloader.app.ui.quickpopup.QuickTab
 import com.videodownloader.app.ui.quickpopup.SheetOrigin
@@ -71,6 +83,7 @@ fun BrowserScreen(
     onNavigateToDownloads: () -> Unit,
     onNavigateToUpdates: () -> Unit = {},
     onNavigateToFetchResults: (FetchHandoff) -> Unit,
+    onNavigateToPlaylistFetchResults: (String) -> Unit = {},
     viewModel: BrowserViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -90,6 +103,12 @@ fun BrowserScreen(
     var showNothingFoundSheet by remember { mutableStateOf(false) }
     var showVideosFoundSheet by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var playlistSheetOpen by remember { mutableStateOf(false) }
+    var playlistIsChecking by remember { mutableStateOf(false) }
+    var playlistCheckResult by remember { mutableStateOf<PlaylistCheckResult?>(null) }
+    var playlistSession by remember { mutableStateOf<PlaylistSessionState?>(null) }
+    var playlistTargetUrl by remember { mutableStateOf("") }
+    var playlistRetry by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -109,12 +128,12 @@ fun BrowserScreen(
         }
     )
 
-    // Lifecycle pause/resume for WebView (§3.6)
+    // Lifecycle pause/resume for active WebView (§3.6, §3.11)
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> viewModel.session.onPause()
-                Lifecycle.Event.ON_RESUME -> viewModel.session.onResume()
+                Lifecycle.Event.ON_PAUSE -> viewModel.session.onPauseActive()
+                Lifecycle.Event.ON_RESUME -> viewModel.session.onResumeActive()
                 else -> {}
             }
         }
@@ -150,8 +169,32 @@ fun BrowserScreen(
     }
 
     LaunchedEffect(Unit) {
-        viewModel.snackbarEvent.collect { msg ->
-            snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Long)
+        viewModel.snackbarEvent.collect { action ->
+            when (action) {
+                is BrowserSnackbarAction.Plain -> {
+                    snackbarHostState.showSnackbar(action.message, duration = SnackbarDuration.Long)
+                }
+                is BrowserSnackbarAction.UndoTab -> {
+                    val res = snackbarHostState.showSnackbar(
+                        message = action.message,
+                        actionLabel = "Undo",
+                        duration = SnackbarDuration.Long,
+                    )
+                    if (res == SnackbarResult.ActionPerformed) {
+                        viewModel.undoClosedTab()
+                    }
+                }
+                is BrowserSnackbarAction.UndoAllTabs -> {
+                    val res = snackbarHostState.showSnackbar(
+                        message = action.message,
+                        actionLabel = "Undo",
+                        duration = SnackbarDuration.Long,
+                    )
+                    if (res == SnackbarResult.ActionPerformed) {
+                        viewModel.undoCloseAllTabs()
+                    }
+                }
+            }
         }
     }
 
@@ -179,8 +222,32 @@ fun BrowserScreen(
                 forceDirect = forceDirect,
                 maxRetries = 2,
                 multiAudioEnabled = settings.multiAudioTrackEnabled,
+                sponsorBlockEnabled = settings.sponsorBlockEnabled,
                 onRetry = { a, m -> viewModel.setQuickRetryStatus(a to m) }
             )) {
+                is RouteResult.PlaylistDetected -> {
+                    viewModel.closeQuickSheet()
+                    playlistTargetUrl = res.url
+                    playlistCheckResult = null
+                    playlistSession = null
+                    playlistIsChecking = true
+                    playlistRetry = null
+                    playlistSheetOpen = true
+                    val pCheck = app.playlistEngine.checkPlaylist(
+                        url = res.url,
+                        headers = headers,
+                        maxRetries = 2,
+                        onRetry = { a, m -> playlistRetry = a to m },
+                    )
+                    playlistCheckResult = pCheck
+                    if (pCheck is PlaylistCheckResult.Ready) {
+                        val s = PlaylistSessionState(info = pCheck.info, headers = headers)
+                        app.playlistSessions[s.id] = s
+                        playlistSession = s
+                    }
+                    playlistIsChecking = false
+                    playlistRetry = null
+                }
                 is RouteResult.Fetched -> {
                     val resultWithHeaders = res.result.copy(headers = headers)
                     viewModel.setQuickResult(resultWithHeaders, null)
@@ -230,7 +297,7 @@ fun BrowserScreen(
             )
         },
         topBar = {
-            if (!uiState.isFullscreen) {
+            if (!uiState.isFullscreen && !uiState.isTabSwitcherOpen) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -405,6 +472,12 @@ fun BrowserScreen(
                                 modifier = Modifier.padding(horizontal = 2.dp)
                             )
 
+                            // Tabs button (§4, §3.11): 48 dp touch target, 24 dp rounded square outline
+                            BrowserTabsButton(
+                                count = uiState.tabCount,
+                                onClick = { viewModel.openTabSwitcher() },
+                            )
+
                             Box {
                                 IconButton(
                                     onClick = { showOverflowMenu = true },
@@ -422,14 +495,18 @@ fun BrowserScreen(
                                     onDismissRequest = { showOverflowMenu = false },
                                     canGoForward = uiState.canGoForward,
                                     isDesktopMode = uiState.isDesktopMode,
+                                    blockAdsEnabled = uiState.blockAdsEnabled,
+                                    blockedOnPage = uiState.blockedOnPage,
                                     onForward = { viewModel.goForward() },
                                     onReload = { viewModel.reload() },
+                                    onNewTab = { viewModel.newTab() },
                                     onFetchThisPage = {
                                         if (uiState.url.isNotEmpty()) {
                                             openQuickSheetForPageFetch(uiState.url)
                                         }
                                     },
                                     onToggleDesktop = { viewModel.toggleDesktopMode() },
+                                    onToggleBlockAds = { viewModel.toggleBlockAds() },
                                     onCopyLink = {
                                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                         clipboard.setPrimaryClip(ClipData.newPlainText("URL", uiState.url))
@@ -482,18 +559,24 @@ fun BrowserScreen(
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
-                AndroidView(
-                    factory = {
-                        viewModel.session.updateContext(it)
-                        viewModel.session.webView.apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
+                val activeWebView = viewModel.session.activeWebView()
+                key(uiState.activeTabId, activeWebView) {
+                    if (activeWebView != null) {
+                        AndroidView(
+                            factory = { ctx ->
+                                viewModel.session.updateContext(ctx)
+                                (activeWebView.parent as? ViewGroup)?.removeView(activeWebView)
+                                activeWebView.apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
 
                 if (uiState.url.isEmpty()) {
                     StartPageView(
@@ -513,6 +596,21 @@ fun BrowserScreen(
                         }
                     )
                 }
+            }
+
+            AnimatedVisibility(
+                visible = uiState.isTabSwitcherOpen,
+                enter = fadeIn(tween(200)),
+                exit = fadeOut(tween(200)),
+            ) {
+                TabSwitcherOverlay(
+                    tabs = uiState.tabs,
+                    onBack = { viewModel.closeTabSwitcher() },
+                    onSelectTab = { viewModel.selectTab(it) },
+                    onCloseTab = { viewModel.closeTabFromSwitcher(it) },
+                    onNewTab = { viewModel.newTab() },
+                    onCloseAllTabs = { viewModel.closeAllTabsFromSwitcher() },
+                )
             }
         }
     }
@@ -536,6 +634,48 @@ fun BrowserScreen(
                 showVideosFoundSheet = false
                 openQuickSheetForEntry(entry, fromList = true)
             }
+        )
+    }
+
+    if (playlistSheetOpen) {
+        val host = runCatching { Uri.parse(playlistTargetUrl).host.orEmpty() }.getOrDefault("")
+        PlaylistSheet(
+            origin = SheetOrigin.BROWSER,
+            sourceUrl = playlistTargetUrl,
+            sourceLabel = "from ${host.removePrefix("www.").ifBlank { "Web" }}",
+            isChecking = playlistIsChecking,
+            retryStatus = playlistRetry,
+            checkResult = playlistCheckResult,
+            session = playlistSession,
+            onDownload = { session, choice ->
+                playlistSheetOpen = false
+                coroutineScope.launch {
+                    val items = PlaylistQueueHelper.buildDownloadItemsFromSheet(session, choice)
+                    PlaylistQueueHelper.enqueueItems(app, items)
+                    val svcIntent = Intent(app, DownloadForegroundService::class.java).apply {
+                        action = DownloadForegroundService.ACTION_START_QUEUE
+                    }
+                    runCatching { androidx.core.content.ContextCompat.startForegroundService(app, svcIntent) }
+                    val res = snackbarHostState.showSnackbar(
+                        message = "${items.size} videos added to downloads",
+                        actionLabel = "View",
+                        duration = SnackbarDuration.Long,
+                    )
+                    if (res == SnackbarResult.ActionPerformed) {
+                        onNavigateToDownloads()
+                    }
+                }
+            },
+            onMoreOptions = { session ->
+                playlistSheetOpen = false
+                onNavigateToPlaylistFetchResults(session.id)
+            },
+            onRetry = { resolveForQuickSheet(null, playlistTargetUrl) },
+            onCheckUpdates = {
+                playlistSheetOpen = false
+                onNavigateToUpdates()
+            },
+            onDismiss = { playlistSheetOpen = false },
         )
     }
 
@@ -757,6 +897,43 @@ private fun BrowserErrorView(
                     Text("Retry")
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun BrowserTabsButton(
+    count: Int,
+    onClick: () -> Unit,
+) {
+    val label = count.coerceIn(1, 10).toString()
+    val a11y = if (count == 1) "1 tab" else "$count tabs"
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier
+            .size(48.dp)
+            .semantics { contentDescription = a11y }
+    ) {
+        Box(
+            modifier = Modifier
+                .size(24.dp)
+                .border(
+                    width = 2.dp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    shape = RoundedCornerShape(6.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
         }
     }
 }

@@ -67,22 +67,36 @@ class N3u8DlEngine(private val appContext: Context) {
     }
 
     suspend fun probeManifest(url: String, headers: RequestHeaders): RouteResult = withContext(Dispatchers.IO) {
+        if (!isHttpUrl(url)) {
+            return@withContext RouteResult.ExtractorError("Unsupported manifest URL scheme")
+        }
         val (binPath, useLinker) = resolveExecutable()
+
+        // Fetch raw manifest text to check DRM, extract child variant URLs (§3.5), and provide Kotlin parser fallback
+        val parsedManifest = parseManifestDirect(url, headers)
+        if (parsedManifest?.error is RouteResult.PermanentError) {
+            return@withContext parsedManifest.error
+        }
 
         // Try native binary first
         val binaryResult = runCatching {
-            val args = mutableListOf(url, "--auto-select", "--skip-download", "--ffmpeg-binary-path", bundledFfmpegPath)
+            val args = mutableListOf(
+                url,
+                "--auto-select",
+                "--skip-download",
+                "--no-log",
+                "--ffmpeg-binary-path", bundledFfmpegPath,
+            )
             headers.toHeaderMap().forEach { (k, v) -> args += listOf("-H", "$k: $v") }
-            val process = ProcessBuilder(buildCommand(args, binPath, useLinker))
+            val pb = ProcessBuilder(buildCommand(args, binPath, useLinker))
+                .directory(appContext.cacheDir)
                 .redirectErrorStream(true)
-                .start()
+            FfmpegRemuxer.configureFfmpegEnv(appContext, pb)
+            val process = pb.start()
             val output = process.inputStream.bufferedReader().readText()
             val exitCode = process.waitFor()
             exitCode to output
         }
-
-        // Also fetch raw manifest text in parallel/when needed to extract exact child variant URLs (§3.5)
-        val parsedManifest = parseManifestDirect(url, headers)
 
         if (binaryResult.isSuccess) {
             val (exitCode, output) = binaryResult.getOrThrow()
@@ -94,8 +108,7 @@ class N3u8DlEngine(private val appContext: Context) {
             }
         }
 
-        // If native binary couldn't run (e.g. x86_64 host without ARM exec) or parsed empty,
-        // use the HTTP manifest parser result (fails cleanly on 403/404/network/invalid manifest).
+        // If native binary couldn't run or parsed empty, use the HTTP manifest parser result
         if (parsedManifest != null) {
             if (parsedManifest.result != null) {
                 return@withContext RouteResult.Fetched(parsedManifest.result)
@@ -123,23 +136,25 @@ class N3u8DlEngine(private val appContext: Context) {
 
         val vidRegex = Regex("(?i)(?:vid).*\\b(\\d+)x(\\d+)\\b")
         val resRegex = Regex("\\b(\\d+)x(\\d+)\\b")
-        val kbpsRegex = Regex("(?i)\\b(\\d+(?:\\.\\d+)?(?:k|M)bps)\\b")
+        val kbpsRegex = Regex("(?i)\\b(\\d+(?:\\.\\d+)?\\s*(?:k|M)bps)\\b")
 
         var streamIndex = 0
-        output.lines().forEach { line ->
+        // N_m3u8DL-RE can concatenate ANSI-stripped log lines without newlines when stdout is redirected
+        val logLines = output.split(Regex("""\r?\n|(?=\d{2}:\d{2}:\d{2}\.\d{3}\s+(?:INFO|WARN|ERROR)\s*:)"""))
+        logLines.forEach { line ->
             val trLine = line.trim()
             if (trLine.isEmpty()) return@forEach
 
             if (vidRegex.containsMatchIn(trLine) || (trLine.contains("Vid") && resRegex.containsMatchIn(trLine))) {
                 val match = resRegex.find(trLine)
                 val height = match?.groupValues?.get(2)?.toIntOrNull() ?: 0
-                val kbpsMatch = kbpsRegex.find(trLine)?.groupValues?.get(1)
+                val kbpsMatch = kbpsRegex.find(trLine)?.groupValues?.get(1)?.replace(" ", "")
                 val bitrate = parseBitrateToBps(kbpsMatch)
                 videoOnly.add(
                     StreamFormat(
                         id = "vid_${streamIndex++}",
                         kind = StreamKind.VIDEO_ONLY,
-                        qualityLabel = if (height > 0) "${height}p" else (match?.value ?: "Video"),
+                        qualityLabel = if (height >= 2160) "4K" else if (height > 0) "${height}p" else (match?.value ?: "Video"),
                         codec = "H.264",
                         container = "mp4",
                         estimatedSizeBytes = null,
@@ -149,14 +164,15 @@ class N3u8DlEngine(private val appContext: Context) {
                         isAdaptiveManifest = true
                     )
                 )
-            } else if (trLine.contains("Aud") || kbpsRegex.containsMatchIn(trLine)) {
+            } else if (trLine.contains("Aud") || (kbpsRegex.containsMatchIn(trLine) && !trLine.contains("Selected"))) {
                 val match = kbpsRegex.find(trLine)
-                val bitrate = parseBitrateToBps(match?.groupValues?.get(1))
+                val kbpsStr = match?.groupValues?.get(1)?.replace(" ", "")
+                val bitrate = parseBitrateToBps(kbpsStr)
                 audioOnly.add(
                     StreamFormat(
                         id = "aud_${streamIndex++}",
                         kind = StreamKind.AUDIO_ONLY,
-                        qualityLabel = match?.value ?: "Audio",
+                        qualityLabel = kbpsStr ?: "Audio",
                         codec = "AAC",
                         container = "m4a",
                         estimatedSizeBytes = null,
@@ -166,7 +182,7 @@ class N3u8DlEngine(private val appContext: Context) {
                         isAdaptiveManifest = true
                     )
                 )
-            } else if (trLine.contains("Sub")) {
+            } else if (trLine.contains("Sub") && !trLine.contains("subtitle streams", ignoreCase = true)) {
                 subtitles.add(
                     SubtitleTrack(
                         languageCode = "und",
@@ -247,10 +263,14 @@ class N3u8DlEngine(private val appContext: Context) {
                 val absUri = uri?.let { resolveRelativeUrl(rootUrl, it) }
                 if (absUri != null) childUrls += absUri
 
+                val rawId = "hls_aud_${audioOnly.size}"
+                var audId = rawId
+                var dup = 1
+                while (audioOnly.any { it.id == audId }) audId = "${rawId}_${dup++}"
                 if (type.equals("AUDIO", true) && absUri != null) {
                     hasAudioRenditions = true
                     audioOnly += StreamFormat(
-                        id = "hls_aud_${audioOnly.size}",
+                        id = audId,
                         kind = StreamKind.AUDIO_ONLY,
                         qualityLabel = "128 kbps",
                         codec = "AAC",
@@ -288,8 +308,15 @@ class N3u8DlEngine(private val appContext: Context) {
                 val codecs = extractAttr(line, "CODECS").orEmpty()
                 val hasAudioGroup = extractAttr(line, "AUDIO") != null
 
+                val baseVidId = "hls_vid_${mix.size + videoOnly.size}"
+                var vidId = baseVidId
+                var vDup = 1
+                while (mix.any { it.id == vidId } || videoOnly.any { it.id == vidId } || audioOnly.any { it.id == vidId }) {
+                    vidId = "${baseVidId}_${vDup++}"
+                }
+
                 val fmt = StreamFormat(
-                    id = "hls_vid_${mix.size + videoOnly.size}",
+                    id = vidId,
                     kind = if (hasAudioRenditions || (codecs.isNotEmpty() && !codecs.contains("mp4a") && !codecs.contains("opus"))) {
                         StreamKind.VIDEO_ONLY
                     } else {
@@ -372,7 +399,14 @@ class N3u8DlEngine(private val appContext: Context) {
                             val bw = parser.getAttributeValue(null, "bandwidth")?.toLongOrNull() ?: 0L
                             val height = parser.getAttributeValue(null, "height")?.toIntOrNull() ?: 0
                             val codecs = parser.getAttributeValue(null, "codecs").orEmpty()
-                            val id = parser.getAttributeValue(null, "id") ?: "rep_${videoOnly.size + audioOnly.size}"
+                            val rawId = (parser.getAttributeValue(null, "id") ?: "rep_${videoOnly.size + audioOnly.size}")
+                                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                                .ifBlank { "rep_${videoOnly.size + audioOnly.size}" }
+                            var id = rawId
+                            var dupSeq = 1
+                            while (videoOnly.any { it.id == id } || audioOnly.any { it.id == id }) {
+                                id = "${rawId}_${dupSeq++}"
+                            }
                             if (mime.startsWith("audio/") || (height == 0 && (codecs.contains("mp4a") || codecs.contains("opus")))) {
                                 val kbps = if (bw > 0) (bw / 1000L).toInt() else 128
                                 audioOnly += StreamFormat(
@@ -415,6 +449,18 @@ class N3u8DlEngine(private val appContext: Context) {
                 }
                 parser.next()
             }
+        }
+
+        val hasDrmMarkers = body.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed", ignoreCase = true) ||
+            body.contains("9a04f079-9840-4286-ab92-e65be0885f95", ignoreCase = true) ||
+            body.contains("urn:mpeg:dash:mp4protection:2011", ignoreCase = true) ||
+            (body.contains("<ContentProtection", ignoreCase = true) && !body.contains("e2719d58-a985-b3c9-781a-b030af78d30e", ignoreCase = true))
+
+        if (hasDrmMarkers) {
+            return ManifestParseOutcome(
+                error = RouteResult.PermanentError("This stream is DRM-protected and can't be downloaded"),
+                childUrls = childUrls.distinct(),
+            )
         }
 
         if (videoOnly.isEmpty() && audioOnly.isEmpty()) {
@@ -463,21 +509,33 @@ class N3u8DlEngine(private val appContext: Context) {
         threadCount: Int,
         onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
     ): EngineDownloadResult = withContext(Dispatchers.IO) {
+        if (!isHttpUrl(stream.directUrl)) {
+            return@withContext EngineDownloadResult.Failure("Unsupported URL: ${stream.directUrl.take(40)}")
+        }
+        val safeSaveName = stream.id.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "stream" }
         try {
+            val outDirFile = File(outputDir).apply { mkdirs() }
             val (binPath, useLinker) = resolveExecutable()
             val args = mutableListOf(
                 stream.directUrl,
                 "--thread-count", threadCount.coerceIn(1, 32).toString(),
                 "--save-dir", outputDir,
-                "--save-name", stream.id,
+                "--save-name", safeSaveName,
+                "--tmp-dir", outputDir,
+                "--no-log",
                 "--ffmpeg-binary-path", bundledFfmpegPath,
                 "--auto-select",
             )
+            if (FfmpegRemuxer.isX86Host()) {
+                args += "--binary-merge"
+            }
             headers.toHeaderMap().forEach { (k, v) -> args += listOf("-H", "$k: $v") }
 
-            val process = ProcessBuilder(buildCommand(args, binPath, useLinker))
+            val pb = ProcessBuilder(buildCommand(args, binPath, useLinker))
+                .directory(outDirFile)
                 .redirectErrorStream(true)
-                .start()
+            FfmpegRemuxer.configureFfmpegEnv(appContext, pb)
+            val process = pb.start()
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
@@ -493,30 +551,312 @@ class N3u8DlEngine(private val appContext: Context) {
             }
             val exitCode = process.waitFor()
             if (exitCode == 0) {
-                val dir = File(outputDir)
-                val outFiles = dir.listFiles { _, name -> name.startsWith(stream.id) && !name.endsWith(".part") }
+                val outFiles = outDirFile.listFiles { _, name ->
+                    name.startsWith(safeSaveName) &&
+                        !name.endsWith(".part", true) &&
+                        !name.endsWith(".seg", true) &&
+                        !name.endsWith(".json", true) &&
+                        !name.startsWith(".hls_segs_") &&
+                        !name.startsWith(".dash_segs_")
+                }
                 val actualOutFile = outFiles?.maxByOrNull { it.lastModified() }
                 if (actualOutFile != null && actualOutFile.length() > 0L) {
                     return@withContext EngineDownloadResult.Success(actualOutFile.absolutePath)
                 }
             }
-            Log.w("N3u8DlEngine", "N_m3u8DL-RE CLI exited with code $exitCode; trying Kotlin HLS fallback")
-            downloadHlsKotlin(stream, headers, outputDir, onProgress)
+            Log.w("N3u8DlEngine", "N_m3u8DL-RE CLI exited with code $exitCode; using Kotlin manifest downloader")
+            downloadManifestKotlin(stream, safeSaveName, headers, outputDir, onProgress)
         } catch (e: Exception) {
-            Log.w("N3u8DlEngine", "N_m3u8DL-RE CLI failed (${e.message}); trying Kotlin HLS fallback")
-            downloadHlsKotlin(stream, headers, outputDir, onProgress)
+            Log.w("N3u8DlEngine", "N_m3u8DL-RE CLI failed (${e.message}); using Kotlin manifest downloader")
+            downloadManifestKotlin(stream, safeSaveName, headers, outputDir, onProgress)
         }
     }
 
-    private fun downloadHlsKotlin(
+    private fun downloadManifestKotlin(
         stream: StreamFormat,
+        safeSaveName: String,
         headers: RequestHeaders,
         outputDir: String,
         onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
     ): EngineDownloadResult {
         return try {
+            val req = Request.Builder().url(stream.directUrl).apply {
+                headers.toHeaderMap().forEach { (k, v) -> header(k, v) }
+            }.build()
+            val (code, contentType, body) = httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val msg = if (resp.code == 403) "HTTP 403: Forbidden" else if (resp.code == 410) "HTTP 410: Gone" else "HTTP ${resp.code}"
+                    return EngineDownloadResult.Failure(msg)
+                }
+                Triple(
+                    resp.code,
+                    resp.header("Content-Type").orEmpty().lowercase(),
+                    resp.body?.string().orEmpty(),
+                )
+            }
+            if (code !in 200..299 || body.isBlank()) {
+                return EngineDownloadResult.Failure("Failed to fetch stream manifest")
+            }
+
+            if (body.contains("#EXTM3U") || contentType.contains("mpegurl")) {
+                downloadHlsKotlin(stream, safeSaveName, headers, outputDir, body, onProgress)
+            } else if (body.contains("<MPD", ignoreCase = true) || contentType.contains("dash+xml")) {
+                downloadDashKotlin(stream, safeSaveName, headers, outputDir, body, onProgress)
+            } else {
+                // Direct media URL (non-manifest)
+                val ext = stream.container.ifBlank { "mp4" }
+                val dest = File(outputDir, "$safeSaveName.$ext")
+                downloadSingleHttpFileResumable(stream.directUrl, headers, dest, onProgress)
+            }
+        } catch (e: Exception) {
+            EngineDownloadResult.Failure(e.message ?: e.toString())
+        }
+    }
+
+    private fun downloadDashKotlin(
+        stream: StreamFormat,
+        safeSaveName: String,
+        headers: RequestHeaders,
+        outputDir: String,
+        mpdXml: String,
+        onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+    ): EngineDownloadResult {
+        val hasDrm = mpdXml.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed", ignoreCase = true) ||
+            mpdXml.contains("9a04f079-9840-4286-ab92-e65be0885f95", ignoreCase = true) ||
+            mpdXml.contains("urn:mpeg:dash:mp4protection:2011", ignoreCase = true) ||
+            (mpdXml.contains("<ContentProtection", ignoreCase = true) && !mpdXml.contains("e2719d58-a985-b3c9-781a-b030af78d30e", ignoreCase = true))
+        if (hasDrm) {
+            return EngineDownloadResult.Failure("This stream is DRM-protected and can't be downloaded")
+        }
+
+        data class RepCandidate(
+            val id: String,
+            val mime: String,
+            val height: Int,
+            val bandwidth: Long,
+            val baseUrl: String?,
+            val segmentUrls: List<String>,
+        )
+
+        val candidates = mutableListOf<RepCandidate>()
+        val usedIds = mutableSetOf<String>()
+        var mpdBaseUrl: String? = null
+        var periodBaseUrl: String? = null
+        var adaptBaseUrl: String? = null
+        var currentMime = ""
+        var currentInitTpl: String? = null
+        var currentMediaTpl: String? = null
+        var currentStartNum = 1
+        var currentTimescale = 1L
+        var currentSegDuration = 0L
+        val periodDurSec = parseIsoDurationSec(Regex("""mediaPresentationDuration="([^"]+)"""").find(mpdXml)?.groupValues?.get(1))
+
+        var insideRep = false
+        var insideAdapt = false
+        var insidePeriod = false
+        var repRawId = ""
+        var repMime = ""
+        var repHeight = 0
+        var repBw = 0L
+        var repBaseUrl: String? = null
+        var repInitTpl: String? = null
+        var repMediaTpl: String? = null
+        var repStartNum = 1
+        var repTimescale = 1L
+        var repSegDuration = 0L
+        val repSegmentListUrls = mutableListOf<String>()
+        val timelineSegmentTimes = mutableListOf<Pair<Long, Long>>() // (startT, d)
+        var lastTimeT = 0L
+        var totalIndex = 0
+
+        runCatching {
+            val factory = XmlPullParserFactory.newInstance()
+            val parser = factory.newPullParser()
+            parser.setInput(StringReader(mpdXml))
+            while (parser.eventType != XmlPullParser.END_DOCUMENT) {
+                when (parser.eventType) {
+                    XmlPullParser.START_TAG -> when (parser.name) {
+                        "Period" -> {
+                            insidePeriod = true
+                            periodBaseUrl = null
+                        }
+                        "AdaptationSet" -> {
+                            insideAdapt = true
+                            adaptBaseUrl = null
+                            currentMime = parser.getAttributeValue(null, "mimeType").orEmpty()
+                            currentInitTpl = null
+                            currentMediaTpl = null
+                            currentStartNum = 1
+                            currentTimescale = 1L
+                            currentSegDuration = 0L
+                        }
+                        "Representation" -> {
+                            insideRep = true
+                            repRawId = (parser.getAttributeValue(null, "id") ?: "rep_$totalIndex")
+                                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                                .ifBlank { "rep_$totalIndex" }
+                            repMime = parser.getAttributeValue(null, "mimeType") ?: currentMime
+                            repHeight = parser.getAttributeValue(null, "height")?.toIntOrNull() ?: 0
+                            repBw = parser.getAttributeValue(null, "bandwidth")?.toLongOrNull() ?: 0L
+                            repBaseUrl = null
+                            repInitTpl = currentInitTpl
+                            repMediaTpl = currentMediaTpl
+                            repStartNum = currentStartNum
+                            repTimescale = currentTimescale
+                            repSegDuration = currentSegDuration
+                            repSegmentListUrls.clear()
+                            timelineSegmentTimes.clear()
+                            lastTimeT = 0L
+                            totalIndex++
+                        }
+                        "BaseURL" -> {
+                            val raw = parser.nextText().trim()
+                            if (raw.isNotEmpty()) {
+                                val resolved = resolveRelativeUrl(stream.directUrl, raw)
+                                when {
+                                    insideRep -> repBaseUrl = resolved
+                                    insideAdapt -> adaptBaseUrl = resolved
+                                    insidePeriod -> periodBaseUrl = resolved
+                                    else -> mpdBaseUrl = resolved
+                                }
+                            }
+                        }
+                        "SegmentTemplate" -> {
+                            val init = parser.getAttributeValue(null, "initialization")
+                            val med = parser.getAttributeValue(null, "media")
+                            val sn = parser.getAttributeValue(null, "startNumber")?.toIntOrNull()
+                            val ts = parser.getAttributeValue(null, "timescale")?.toLongOrNull()
+                            val dur = parser.getAttributeValue(null, "duration")?.toLongOrNull()
+                            if (insideRep) {
+                                if (init != null) repInitTpl = init
+                                if (med != null) repMediaTpl = med
+                                if (sn != null) repStartNum = sn
+                                if (ts != null) repTimescale = ts
+                                if (dur != null) repSegDuration = dur
+                            } else {
+                                if (init != null) currentInitTpl = init
+                                if (med != null) currentMediaTpl = med
+                                if (sn != null) currentStartNum = sn
+                                if (ts != null) currentTimescale = ts
+                                if (dur != null) currentSegDuration = dur
+                            }
+                        }
+                        "SegmentURL" -> {
+                            val med = parser.getAttributeValue(null, "media")
+                            if (!med.isNullOrBlank()) {
+                                val base = repBaseUrl ?: adaptBaseUrl ?: periodBaseUrl ?: mpdBaseUrl ?: stream.directUrl
+                                repSegmentListUrls += resolveRelativeUrl(base, med)
+                            }
+                        }
+                        "S" -> {
+                            val t = parser.getAttributeValue(null, "t")?.toLongOrNull() ?: lastTimeT
+                            val d = parser.getAttributeValue(null, "d")?.toLongOrNull() ?: 0L
+                            val r = parser.getAttributeValue(null, "r")?.toIntOrNull() ?: 0
+                            var curT = t
+                            for (rep in 0..r.coerceAtMost(5000)) {
+                                timelineSegmentTimes += curT to d
+                                curT += d
+                            }
+                            lastTimeT = curT
+                        }
+                    }
+                    XmlPullParser.END_TAG -> when (parser.name) {
+                        "Representation" -> {
+                            var uniqueId = repRawId
+                            var seq = 1
+                            while (!usedIds.add(uniqueId)) {
+                                uniqueId = "${repRawId}_${seq++}"
+                            }
+                            val base = repBaseUrl ?: adaptBaseUrl ?: periodBaseUrl ?: mpdBaseUrl ?: stream.directUrl
+                            val expandedSegs = mutableListOf<String>()
+                            if (repSegmentListUrls.isNotEmpty()) {
+                                expandedSegs += repSegmentListUrls.filter { isHttpUrl(it) }
+                            } else if (!repMediaTpl.isNullOrBlank()) {
+                                val expandVars = { tpl: String, num: Int, timeVal: Long ->
+                                    tpl.replace("\$RepresentationID\$", repRawId)
+                                        .replace("\$Bandwidth\$", repBw.toString())
+                                        .replace("\$Number\$", num.toString())
+                                        .replace("\$Time\$", timeVal.toString())
+                                }
+                                repInitTpl?.let { init ->
+                                    val resolvedInit = resolveRelativeUrl(base, expandVars(init, repStartNum, 0L))
+                                    if (isHttpUrl(resolvedInit)) expandedSegs += resolvedInit
+                                }
+                                if (timelineSegmentTimes.isNotEmpty()) {
+                                    timelineSegmentTimes.forEachIndexed { idx, (tVal, _) ->
+                                        val u = resolveRelativeUrl(base, expandVars(repMediaTpl!!, repStartNum + idx, tVal))
+                                        if (isHttpUrl(u)) expandedSegs += u
+                                    }
+                                } else if (repSegDuration > 0L && repTimescale > 0L && periodDurSec > 0.0) {
+                                    val segSec = repSegDuration.toDouble() / repTimescale.toDouble()
+                                    val count = Math.ceil(periodDurSec / segSec).toInt().coerceIn(1, 5000)
+                                    for (i in 0 until count) {
+                                        val u = resolveRelativeUrl(base, expandVars(repMediaTpl!!, repStartNum + i, i * repSegDuration))
+                                        if (isHttpUrl(u)) expandedSegs += u
+                                    }
+                                }
+                            }
+                            candidates += RepCandidate(
+                                id = uniqueId,
+                                mime = repMime,
+                                height = repHeight,
+                                bandwidth = repBw,
+                                baseUrl = base.takeIf { it != stream.directUrl && isHttpUrl(it) },
+                                segmentUrls = expandedSegs,
+                            )
+                            insideRep = false
+                        }
+                        "AdaptationSet" -> insideAdapt = false
+                        "Period" -> insidePeriod = false
+                    }
+                }
+                parser.next()
+            }
+        }
+
+        if (candidates.isEmpty()) {
+            return EngineDownloadResult.Failure("No downloadable streams found in DASH manifest")
+        }
+
+        val target = candidates.firstOrNull { it.id == stream.id }
+            ?: candidates.firstOrNull {
+                val wantAudio = stream.kind == StreamKind.AUDIO_ONLY
+                val isAud = it.mime.startsWith("audio/") || it.height == 0
+                wantAudio == isAud && (wantAudio || it.height == stream.effectiveResolutionPx)
+            }
+            ?: candidates.first()
+
+        val ext = if (target.mime.contains("audio/") || stream.kind == StreamKind.AUDIO_ONLY) "m4a" else "mp4"
+        val destFile = File(outputDir, "$safeSaveName.$ext")
+
+        if (target.segmentUrls.isNotEmpty()) {
+            return downloadSegmentsResumable(
+                urls = target.segmentUrls,
+                ckptDir = File(outputDir, ".dash_segs_$safeSaveName"),
+                headers = headers,
+                destFile = destFile,
+                onProgress = onProgress,
+            )
+        }
+
+        val directBase = target.baseUrl
+        if (directBase != null && isHttpUrl(directBase)) {
+            return downloadSingleHttpFileResumable(directBase, headers, destFile, onProgress)
+        }
+        return EngineDownloadResult.Failure("DASH manifest uses an unsupported segment addressing scheme")
+    }
+
+    private fun downloadHlsKotlin(
+        stream: StreamFormat,
+        safeSaveName: String,
+        headers: RequestHeaders,
+        outputDir: String,
+        initialBody: String? = null,
+        onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+    ): EngineDownloadResult {
+        return try {
             var playlistUrl = stream.directUrl
-            var body = fetchUrlText(playlistUrl, headers)
+            var body = initialBody ?: fetchUrlText(playlistUrl, headers)
                 ?: return EngineDownloadResult.Failure("Failed to fetch playlist")
 
             // If pointed at a master playlist, pick best matching variant URL
@@ -527,12 +867,13 @@ class N3u8DlEngine(private val appContext: Context) {
                     .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
                     ?: return EngineDownloadResult.Failure("No variant stream in master playlist")
                 playlistUrl = resolveRelativeUrl(playlistUrl, firstVariant)
+                if (!isHttpUrl(playlistUrl)) return EngineDownloadResult.Failure("Invalid variant URL in HLS playlist")
                 body = fetchUrlText(playlistUrl, headers)
                     ?: return EngineDownloadResult.Failure("Failed to fetch variant playlist")
             }
 
             if (body.contains("#EXT-X-KEY:") && body.contains("SAMPLE-AES", ignoreCase = true)) {
-                return EngineDownloadResult.Failure("DRM-protected stream cannot be downloaded")
+                return EngineDownloadResult.Failure("This stream is DRM-protected and can't be downloaded")
             }
 
             val segments = mutableListOf<String>()
@@ -540,9 +881,13 @@ class N3u8DlEngine(private val appContext: Context) {
             for (rawLine in body.lines()) {
                 val line = rawLine.trim()
                 if (line.startsWith("#EXT-X-MAP:")) {
-                    extractAttr(line, "URI")?.let { initMapUrl = resolveRelativeUrl(playlistUrl, it) }
+                    extractAttr(line, "URI")?.let {
+                        val abs = resolveRelativeUrl(playlistUrl, it)
+                        if (isHttpUrl(abs)) initMapUrl = abs
+                    }
                 } else if (line.isNotEmpty() && !line.startsWith("#")) {
-                    segments += resolveRelativeUrl(playlistUrl, line)
+                    val abs = resolveRelativeUrl(playlistUrl, line)
+                    if (isHttpUrl(abs)) segments += abs
                 }
             }
             if (segments.isEmpty()) {
@@ -551,48 +896,190 @@ class N3u8DlEngine(private val appContext: Context) {
 
             val isFmp4 = initMapUrl != null || segments.first().substringBefore('?').endsWith(".m4s", true)
             val ext = if (isFmp4) "mp4" else "ts"
-            val outFile = File(outputDir, "${stream.id}.$ext")
+            val outFile = File(outputDir, "$safeSaveName.$ext")
             val allParts = buildList {
                 if (initMapUrl != null) add(initMapUrl!!)
                 addAll(segments)
             }
-
-            val startTime = System.currentTimeMillis()
-            var totalBytes = 0L
-            outFile.outputStream().use { out ->
-                allParts.forEachIndexed { idx, segUrl ->
-                    if (Thread.currentThread().isInterrupted) throw InterruptedException("Cancelled")
-                    val req = Request.Builder().url(segUrl).apply {
-                        headers.toHeaderMap().forEach { (k, v) -> header(k, v) }
-                    }.build()
-                    httpClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) throw java.io.IOException("Segment HTTP ${resp.code}")
-                        val bytes = resp.body?.bytes() ?: ByteArray(0)
-                        out.write(bytes)
-                        totalBytes += bytes.size
-                    }
-                    val elapsedSec = ((System.currentTimeMillis() - startTime) / 1000.0).coerceAtLeast(0.1)
-                    val speedBps = (totalBytes / elapsedSec).toLong()
-                    val pct = (((idx + 1) * 100) / allParts.size).coerceIn(0, 100)
-                    val rem = if (idx + 1 < allParts.size && pct > 0) {
-                        ((elapsedSec * (allParts.size - idx - 1)) / (idx + 1)).toLong()
-                    } else 0L
-                    onProgress(pct, speedBps, rem)
-                }
-                out.flush()
-            }
-
-            if (outFile.exists() && outFile.length() > 0L) {
-                EngineDownloadResult.Success(outFile.absolutePath)
-            } else {
-                EngineDownloadResult.Failure("Downloaded HLS file is empty")
-            }
+            downloadSegmentsResumable(
+                urls = allParts,
+                ckptDir = File(outputDir, ".hls_segs_$safeSaveName"),
+                headers = headers,
+                destFile = outFile,
+                onProgress = onProgress,
+            )
         } catch (e: Exception) {
             EngineDownloadResult.Failure(e.message ?: e.toString())
         }
     }
 
+    private fun downloadSegmentsResumable(
+        urls: List<String>,
+        ckptDir: File,
+        headers: RequestHeaders,
+        destFile: File,
+        onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+    ): EngineDownloadResult {
+        ckptDir.mkdirs()
+        val startTime = System.currentTimeMillis()
+        var sessionBytes = 0L
+        val segFiles = ArrayList<File>(urls.size)
+
+        urls.forEachIndexed { idx, segUrl ->
+            if (Thread.currentThread().isInterrupted) throw InterruptedException("Cancelled")
+            val segFile = File(ckptDir, "seg_${idx.toString().padStart(6, '0')}.bin")
+            segFiles += segFile
+            if (!segFile.exists() || segFile.length() == 0L) {
+                val tmpSeg = File(ckptDir, "seg_${idx.toString().padStart(6, '0')}.part")
+                val req = Request.Builder().url(segUrl).apply {
+                    headers.toHeaderMap().forEach { (k, v) -> header(k, v) }
+                }.build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val msg = if (resp.code == 403) "HTTP 403: Forbidden" else if (resp.code == 410) "HTTP 410: Gone" else "Segment HTTP ${resp.code}"
+                        return EngineDownloadResult.Failure(msg)
+                    }
+                    val streamBody = resp.body?.byteStream() ?: return EngineDownloadResult.Failure("Empty segment body")
+                    tmpSeg.outputStream().use { out ->
+                        streamBody.copyTo(out)
+                        out.flush()
+                    }
+                    tmpSeg.renameTo(segFile)
+                }
+                sessionBytes += segFile.length()
+            }
+            val elapsedSec = ((System.currentTimeMillis() - startTime) / 1000.0).coerceAtLeast(0.1)
+            val speedBps = (sessionBytes / elapsedSec).toLong()
+            val pct = (((idx + 1) * 100) / urls.size).coerceIn(0, 100)
+            val rem = if (idx + 1 < urls.size && pct > 0) {
+                ((elapsedSec * (urls.size - idx - 1)) / (idx + 1)).toLong()
+            } else 0L
+            onProgress(pct, speedBps, rem)
+        }
+
+        destFile.parentFile?.mkdirs()
+        destFile.outputStream().use { out ->
+            val buf = ByteArray(64 * 1024)
+            segFiles.forEach { sf ->
+                sf.inputStream().use { inp ->
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            out.flush()
+        }
+        runCatching { ckptDir.deleteRecursively() }
+        return if (destFile.exists() && destFile.length() > 0L) {
+            EngineDownloadResult.Success(destFile.absolutePath)
+        } else {
+            EngineDownloadResult.Failure("Assembled stream file is empty")
+        }
+    }
+
+    private fun downloadSingleHttpFileResumable(
+        url: String,
+        headers: RequestHeaders,
+        destFile: File,
+        onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+    ): EngineDownloadResult {
+        if (!isHttpUrl(url)) return EngineDownloadResult.Failure("Unsupported URL")
+        destFile.parentFile?.mkdirs()
+        val partFile = File("${destFile.absolutePath}.part")
+        var existingBytes = if (partFile.exists()) partFile.length() else 0L
+
+        val reqBuilder = Request.Builder().url(url)
+        headers.toHeaderMap().forEach { (k, v) -> reqBuilder.header(k, v) }
+        if (existingBytes > 0L) {
+            reqBuilder.header("Range", "bytes=$existingBytes-")
+        }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.code == 416) {
+                // Server rejected range; reset partial file and restart cleanly once
+                partFile.delete()
+                existingBytes = 0L
+                val retryReq = Request.Builder().url(url).apply {
+                    headers.toHeaderMap().forEach { (k, v) -> header(k, v) }
+                }.build()
+                httpClient.newCall(retryReq).execute().use { r2 ->
+                    if (!r2.isSuccessful) {
+                        val msg = if (r2.code == 403) "HTTP 403: Forbidden" else if (r2.code == 410) "HTTP 410: Gone" else "HTTP ${r2.code}"
+                        return EngineDownloadResult.Failure(msg)
+                    }
+                    streamResponseToFile(r2, partFile, 0L, append = false, onProgress = onProgress)
+                }
+            } else {
+                if (!resp.isSuccessful) {
+                    val msg = if (resp.code == 403) "HTTP 403: Forbidden" else if (resp.code == 410) "HTTP 410: Gone" else "HTTP ${resp.code}"
+                    return EngineDownloadResult.Failure(msg)
+                }
+                val isPartial = resp.code == 206 && existingBytes > 0L
+                if (!isPartial) existingBytes = 0L
+                streamResponseToFile(resp, partFile, existingBytes, append = isPartial, onProgress = onProgress)
+            }
+        }
+
+        if (destFile.exists()) destFile.delete()
+        if (partFile.renameTo(destFile) && destFile.length() > 0L) {
+            return EngineDownloadResult.Success(destFile.absolutePath)
+        }
+        return EngineDownloadResult.Failure("Failed to finalize downloaded file")
+    }
+
+    private fun streamResponseToFile(
+        resp: okhttp3.Response,
+        partFile: File,
+        startOffset: Long,
+        append: Boolean,
+        onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+    ) {
+        val body = resp.body ?: return
+        val contentLen = body.contentLength()
+        val totalBytes = if (contentLen > 0) startOffset + contentLen else -1L
+        var downloaded = startOffset
+        val startMs = System.currentTimeMillis()
+        java.io.FileOutputStream(partFile, append).use { out ->
+            body.byteStream().use { inp ->
+                val buf = ByteArray(64 * 1024)
+                var lastReportMs = 0L
+                while (true) {
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException("Cancelled")
+                    val n = inp.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    downloaded += n
+                    val now = System.currentTimeMillis()
+                    if (now - lastReportMs >= 250L || (totalBytes > 0 && downloaded >= totalBytes)) {
+                        lastReportMs = now
+                        val elapsedSec = ((now - startMs) / 1000.0).coerceAtLeast(0.1)
+                        val speed = ((downloaded - startOffset) / elapsedSec).toLong()
+                        val pct = if (totalBytes > 0) ((downloaded * 100) / totalBytes).toInt().coerceIn(0, 100) else 50
+                        val rem = if (totalBytes > 0 && speed > 0) ((totalBytes - downloaded) / speed) else null
+                        onProgress(pct, speed, rem)
+                    }
+                }
+            }
+            out.flush()
+        }
+    }
+
+    private fun isHttpUrl(url: String): Boolean =
+        url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+
+    private fun parseIsoDurationSec(iso: String?): Double {
+        if (iso.isNullOrBlank()) return 0.0
+        val m = Regex("""^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$""").find(iso.trim()) ?: return 0.0
+        val h = m.groupValues[1].toDoubleOrNull() ?: 0.0
+        val min = m.groupValues[2].toDoubleOrNull() ?: 0.0
+        val s = m.groupValues[3].toDoubleOrNull() ?: 0.0
+        return h * 3600.0 + min * 60.0 + s
+    }
+
     private fun fetchUrlText(url: String, headers: RequestHeaders): String? {
+        if (!isHttpUrl(url)) return null
         val req = Request.Builder().url(url).apply {
             headers.toHeaderMap().forEach { (k, v) -> header(k, v) }
         }.build()

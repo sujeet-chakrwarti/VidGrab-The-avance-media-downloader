@@ -4,23 +4,28 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import android.webkit.WebView
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
+import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Manages document-start JavaScript injection and WebMessageListener (§3.1, §3.9, rule B7, B8).
+ * Manages document-start JavaScript injection, WebMessageListener (§3.1, §3.9, rule B7, B8),
+ * and cosmetic ad-hiding stylesheet injection (§3.12).
  */
 class PageObserverHook(
     private val context: Context,
-    private val detector: MediaDetector
+    private val detector: MediaDetector,
+    private val adBlocker: AdBlocker = AdBlocker.get(context),
 ) {
     private var scriptContent: String? = null
     private val messageCounter = AtomicInteger(0)
     @Volatile
     private var lastCounterReset = System.currentTimeMillis()
+    private val cosmeticHandlers = WeakHashMap<WebView, ScriptHandler>()
 
     init {
         try {
@@ -28,7 +33,11 @@ class PageObserverHook(
         } catch (_: Exception) {}
     }
 
-    fun attach(webView: WebView, getTopFrameUrl: () -> String) {
+    fun attach(
+        webView: WebView,
+        blockAdsEnabled: Boolean,
+        getTopFrameUrl: () -> String,
+    ) {
         val script = scriptContent ?: return
         val originRules = setOf("*")
 
@@ -56,6 +65,20 @@ class PageObserverHook(
             }
         }.onFailure {
             Log.i("VidGrabCounter", "hook.unsupported")
+        }
+
+        updateCosmeticScript(webView, blockAdsEnabled)
+    }
+
+    fun updateCosmeticScript(webView: WebView, blockAdsEnabled: Boolean) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+        runCatching { cosmeticHandlers.remove(webView)?.remove() }
+        val cosmetic = adBlocker.cosmeticScript
+        if (blockAdsEnabled && cosmetic.isNotEmpty()) {
+            runCatching {
+                val handler = WebViewCompat.addDocumentStartJavaScript(webView, cosmetic, setOf("*"))
+                cosmeticHandlers[webView] = handler
+            }
         }
     }
 

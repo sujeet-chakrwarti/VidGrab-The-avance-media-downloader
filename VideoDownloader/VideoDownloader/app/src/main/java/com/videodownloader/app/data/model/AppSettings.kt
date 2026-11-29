@@ -26,6 +26,10 @@ data class AppSettings(
     val searchEngine: SearchEngine = SearchEngine.GOOGLE, // §4.7 Browser search engine
     val lastQuickTab: String = "VIDEO",                   // Design §7 remember last used tab
     val notificationPrompted: Boolean = false,            // Design §11 ask on first Download
+    val browserBlockAds: Boolean = true,                  // §3.12 Block ads switch (default on)
+    val sponsorBlockEnabled: Boolean = false,             // §4.11 SponsorBlock switch (default off)
+    val sponsorBlockMode: SponsorBlockMode = SponsorBlockMode.RECOMMENDED,
+    val sponsorBlockCustom: Map<SponsorBlockCategory, SponsorBlockAction> = defaultSponsorBlockCustom(),
 )
 
 const val MIN_THREAD_COUNT = 1

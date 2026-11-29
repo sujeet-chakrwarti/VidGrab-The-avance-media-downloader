@@ -39,7 +39,11 @@ import com.videodownloader.app.ui.downloadmanager.DownloadManagerScreen
 import com.videodownloader.app.ui.fetchresults.FetchResultsScreen
 import com.videodownloader.app.ui.home.HomeScreen
 import com.videodownloader.app.ui.navigation.Screen
+import com.videodownloader.app.ui.playlist.PlaylistFetchResultsScreen
+import com.videodownloader.app.ui.playlist.VideoWiseQualityScreen
 import com.videodownloader.app.ui.settings.SettingsScreen
+import com.videodownloader.app.ui.settings.SponsorBlockMoreOptionsScreen
+import com.videodownloader.app.ui.settings.SponsorBlockScreen
 import com.videodownloader.app.ui.settings.UpdatesScreen
 import com.videodownloader.app.ui.theme.VideoDownloaderTheme
 import com.videodownloader.app.util.SimpleViewModelFactory
@@ -107,6 +111,7 @@ private fun AppScaffold(
     onFinishActivity: () -> Unit,
 ) {
     val app = currentApp()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
@@ -142,6 +147,7 @@ private fun AppScaffold(
     LaunchedEffect(incomingIntent) {
         val intent = incomingIntent ?: return@LaunchedEffect
         val fetchId = intent.getStringExtra("fetch_id")
+        val playlistSessionId = intent.getStringExtra("playlist_session_id")
         val fromShare = intent.getBooleanExtra("from_share", false)
         val browserUrl = intent.getStringExtra("browser_url")
         val fromShareError = intent.getBooleanExtra("from_share_error", false)
@@ -149,6 +155,12 @@ private fun AppScaffold(
         val openUpdates = intent.getBooleanExtra("open_updates", false)
 
         when {
+            !playlistSessionId.isNullOrBlank() && app.playlistSessions.containsKey(playlistSessionId) -> {
+                launchedFromShare = fromShare
+                navController.navigate(Screen.PlaylistFetchResults.createRoute(playlistSessionId)) {
+                    launchSingleTop = true
+                }
+            }
             !fetchId.isNullOrBlank() && app.fetchResultCache.containsKey(fetchId) -> {
                 launchedFromShare = fromShare
                 navController.navigate(Screen.FetchResults.createRoute(fetchId)) {
@@ -258,6 +270,17 @@ private fun AppScaffold(
                     onOpenUpdates = {
                         navController.navigate(Screen.Updates.route)
                     },
+                    onOpenPlaylistFetchResults = { sessionId ->
+                        launchedFromShare = false
+                        navController.navigate(Screen.PlaylistFetchResults.createRoute(sessionId))
+                    },
+                    onNavigateToDownloads = {
+                        navController.navigate(Screen.DownloadManager.route) {
+                            popUpTo(Screen.Home.route) { saveState = true }
+                            launchSingleTop = true
+                        }
+                    },
+                    snackbarHostState = snackbarHostState,
                 )
             }
 
@@ -313,6 +336,10 @@ private fun AppScaffold(
                             launchSingleTop = true
                         }
                     },
+                    onOpenChooseQuality = { fetchId ->
+                        launchedFromShare = false
+                        navController.navigate(Screen.FetchResults.createRoute(fetchId))
+                    },
                     snackbarHostState = snackbarHostState,
                 )
             }
@@ -320,7 +347,86 @@ private fun AppScaffold(
             composable(Screen.Settings.route) {
                 SettingsScreen(
                     onOpenUpdates = { navController.navigate(Screen.Updates.route) },
+                    onOpenSponsorBlock = { navController.navigate(Screen.SponsorBlock.route) },
                     snackbarHostState = snackbarHostState,
+                )
+            }
+
+            composable(Screen.SponsorBlock.route) {
+                SponsorBlockScreen(
+                    onOpenMoreOptions = { navController.navigate(Screen.SponsorBlockMoreOptions.route) },
+                    onBack = { navController.popBackStack() },
+                )
+            }
+
+            composable(Screen.SponsorBlockMoreOptions.route) {
+                SponsorBlockMoreOptionsScreen(
+                    onBack = { navController.popBackStack() },
+                )
+            }
+
+            composable(
+                route = Screen.PlaylistFetchResults.route,
+                arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
+            ) { backStack ->
+                val sessionId = backStack.arguments?.getString("sessionId").orEmpty()
+                PlaylistFetchResultsScreen(
+                    sessionId = sessionId,
+                    onOpenVideoWise = {
+                        navController.navigate(Screen.VideoWiseQuality.createRoute(sessionId))
+                    },
+                    onDownloadQueued = { queuedCount ->
+                        val msg = "$queuedCount videos added to downloads"
+                        if (launchedFromShare) {
+                            launchedFromShare = false
+                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                            onShareFlowDownloadComplete()
+                        } else {
+                            app.emitSnackbar(msg)
+                            navController.navigate(Screen.DownloadManager.route) {
+                                popUpTo(Screen.Home.route) { saveState = true }
+                                launchSingleTop = true
+                            }
+                        }
+                    },
+                    onBack = {
+                        if (launchedFromShare) {
+                            launchedFromShare = false
+                            onFinishActivity()
+                        } else {
+                            navController.popBackStack()
+                        }
+                    },
+                )
+            }
+
+            composable(
+                route = Screen.VideoWiseQuality.route,
+                arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
+            ) { backStack ->
+                val sessionId = backStack.arguments?.getString("sessionId").orEmpty()
+                VideoWiseQualityScreen(
+                    sessionId = sessionId,
+                    onOpenSingleFetchResults = { handoff ->
+                        val fetchId = UUID.randomUUID().toString()
+                        app.fetchResultCache[fetchId] = handoff
+                        navController.navigate(Screen.FetchResults.createRoute(fetchId))
+                    },
+                    onStartDownload = { queuedCount ->
+                        val msg = "$queuedCount videos added to downloads"
+                        if (launchedFromShare) {
+                            launchedFromShare = false
+                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                            onShareFlowDownloadComplete()
+                        } else {
+                            app.emitSnackbar(msg)
+                            navController.navigate(Screen.DownloadManager.route) {
+                                popUpTo(Screen.Home.route) { saveState = true }
+                                launchSingleTop = true
+                            }
+                        }
+                    },
+                    onBack = { navController.popBackStack() },
                 )
             }
 
@@ -369,6 +475,10 @@ private fun AppScaffold(
                         val fetchId = UUID.randomUUID().toString()
                         app.fetchResultCache[fetchId] = handoff
                         navController.navigate(Screen.FetchResults.createRoute(fetchId))
+                    },
+                    onNavigateToPlaylistFetchResults = { sessionId ->
+                        launchedFromShare = false
+                        navController.navigate(Screen.PlaylistFetchResults.createRoute(sessionId))
                     },
                 )
             }

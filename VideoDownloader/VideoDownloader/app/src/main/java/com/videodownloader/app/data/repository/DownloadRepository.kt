@@ -5,6 +5,7 @@ import com.videodownloader.app.data.local.DownloadItemEntity
 import com.videodownloader.app.data.model.DownloadItem
 import com.videodownloader.app.data.model.DownloadStatus
 import com.videodownloader.app.data.model.RequestHeaders
+import com.videodownloader.app.data.model.SponsorBlockStatus
 import com.videodownloader.app.data.model.StreamSelection
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -37,6 +38,15 @@ class DownloadRepository(private val dao: DownloadDao) {
 
     suspend fun delete(id: String) = dao.delete(id)
 
+    suspend fun findByPlaylistId(playlistId: String): List<DownloadItem> =
+        dao.findByPlaylistId(playlistId).map { it.toDomain() }
+
+    suspend fun updateSelection(id: String, selection: StreamSelection) =
+        dao.updateSelectionJson(id, json.encodeToString(selection))
+
+    suspend fun updateSponsorBlockStatus(id: String, status: SponsorBlockStatus) =
+        dao.updateSponsorBlockStatus(id, status)
+
     private fun DownloadItem.toEntity() = DownloadItemEntity(
         id = id,
         title = title,
@@ -57,6 +67,11 @@ class DownloadRepository(private val dao: DownloadDao) {
         retryCount = retryCount,
         errorMessage = errorMessage,
         createdAtMillis = createdAtMillis,
+        playlistId = playlistId,
+        playlistTitle = playlistTitle,
+        isSkipped = isSkipped,
+        skipReason = skipReason,
+        sponsorBlockStatus = sponsorBlockStatus,
     )
 
     private fun DownloadItemEntity.toDomain() = DownloadItem(
@@ -79,5 +94,10 @@ class DownloadRepository(private val dao: DownloadDao) {
         retryCount = retryCount,
         errorMessage = errorMessage,
         createdAtMillis = createdAtMillis,
+        playlistId = playlistId,
+        playlistTitle = playlistTitle,
+        isSkipped = isSkipped,
+        skipReason = skipReason,
+        sponsorBlockStatus = sponsorBlockStatus,
     )
 }

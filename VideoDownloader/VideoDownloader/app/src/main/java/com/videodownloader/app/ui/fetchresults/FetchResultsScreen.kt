@@ -340,12 +340,31 @@ fun FetchResultsScreen(
 
                     Spacer(Modifier.height(8.dp))
 
+                    val isPlaylistSaveMode = !state.playlistSessionId.isNullOrBlank() && !state.playlistEntryId.isNullOrBlank()
+                    val view = LocalView.current
                     GradientButton(
-                        text = stringResource(R.string.action_download),
-                        icon = Icons.Rounded.Download,
+                        text = if (isPlaylistSaveMode) "Save" else stringResource(R.string.action_download),
+                        icon = if (isPlaylistSaveMode) Icons.Rounded.Check else Icons.Rounded.Download,
                         enabled = state.selection.isValid,
                         onClick = {
-                            viewModel.buildDownloadItem()?.let(startDownload)
+                            if (isPlaylistSaveMode) {
+                                val ps = app.playlistSessions[state.playlistSessionId]
+                                val entryId = state.playlistEntryId
+                                if (ps != null && entryId != null) {
+                                    ps.perVideoOverrides[entryId] = state.selection
+                                }
+                                runCatching {
+                                    val flag = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                                        HapticFeedbackConstants.CONFIRM
+                                    } else {
+                                        HapticFeedbackConstants.LONG_PRESS
+                                    }
+                                    view.performHapticFeedback(flag)
+                                }
+                                onBack?.invoke()
+                            } else {
+                                viewModel.buildDownloadItem()?.let(startDownload)
+                            }
                         },
                     )
                 }

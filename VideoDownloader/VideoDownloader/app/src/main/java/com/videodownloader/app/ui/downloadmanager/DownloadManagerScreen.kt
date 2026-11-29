@@ -37,9 +37,11 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.videodownloader.app.data.model.DownloadItem
 import com.videodownloader.app.data.model.DownloadStatus
+import com.videodownloader.app.data.model.SponsorBlockStatus
 import com.videodownloader.app.data.storage.StoragePublisher
 import com.videodownloader.app.ui.components.PillChip
 import com.videodownloader.app.ui.theme.LocalActionGradient
+import com.videodownloader.app.ui.theme.LocalChipPalette
 import com.videodownloader.app.ui.theme.ThumbnailGradient
 import com.videodownloader.app.ui.theme.tabular
 import kotlinx.coroutines.launch
@@ -48,6 +50,7 @@ import java.util.Locale
 @Composable
 fun DownloadManagerScreen(
     onOpenHome: () -> Unit = {},
+    onOpenChooseQuality: (String) -> Unit = {},
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     viewModel: DownloadManagerViewModel = viewModel(),
 ) {
@@ -74,6 +77,7 @@ fun DownloadManagerScreen(
         viewModel.events.collect { event ->
             when (event) {
                 is DownloadManagerEvent.ShowSnackbar -> snackbarHostState.showSnackbar(event.message)
+                is DownloadManagerEvent.OpenChooseQuality -> onOpenChooseQuality(event.fetchId)
                 is DownloadManagerEvent.RequestMediaDeletePermission -> {
                     runCatching {
                         deletePermissionLauncher.launch(
@@ -209,9 +213,11 @@ fun DownloadManagerScreen(
                     SwipeableDownloadCard(
                         item = item,
                         onTap = {
-                            when (item.status) {
-                                DownloadStatus.COMPLETED -> openPublishedItem(item)
-                                DownloadStatus.FAILED -> viewModel.retry(item)
+                            when {
+                                item.status == DownloadStatus.COMPLETED -> openPublishedItem(item)
+                                item.status == DownloadStatus.FAILED && item.isSkipped ->
+                                    viewModel.chooseQualityForSkipped(item)
+                                item.status == DownloadStatus.FAILED -> viewModel.retry(item)
                                 else -> {}
                             }
                         },
@@ -221,6 +227,7 @@ fun DownloadManagerScreen(
                         onOpen = { openPublishedItem(item) },
                         onShare = { sharePublishedItem(item) },
                         onRetry = { viewModel.retry(item) },
+                        onChooseQuality = { viewModel.chooseQualityForSkipped(item) },
                     )
                 }
             }
@@ -250,6 +257,7 @@ private fun SwipeableDownloadCard(
     onOpen: () -> Unit,
     onShare: () -> Unit,
     onRetry: () -> Unit,
+    onChooseQuality: () -> Unit,
 ) {
     val canSwipeRight = item.status == DownloadStatus.ACTIVE || item.status == DownloadStatus.PAUSED
     val dismissState = rememberSwipeToDismissBoxState(
@@ -310,6 +318,7 @@ private fun SwipeableDownloadCard(
                 onOpen = onOpen,
                 onShare = onShare,
                 onRetry = onRetry,
+                onChooseQuality = onChooseQuality,
             )
         },
     )
@@ -325,8 +334,10 @@ private fun DownloadRowCard(
     onOpen: () -> Unit,
     onShare: () -> Unit,
     onRetry: () -> Unit,
+    onChooseQuality: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val chips = LocalChipPalette.current
 
     Surface(
         modifier = Modifier
@@ -407,30 +418,48 @@ private fun DownloadRowCard(
                 )
                 Spacer(Modifier.height(4.dp))
 
-                val statusText = when (item.status) {
-                    DownloadStatus.QUEUED -> "Queued"
-                    DownloadStatus.ACTIVE -> buildActiveStatusText(item)
-                    DownloadStatus.MERGING -> "Merging audio and video..."
-                    DownloadStatus.SAVING -> "Saving... ${item.progressPercent}%"
-                    DownloadStatus.PAUSED -> "Paused · ${item.progressPercent}%"
-                    DownloadStatus.COMPLETED -> {
+                val isSkipped = item.status == DownloadStatus.FAILED && item.isSkipped
+                val statusText = when {
+                    isSkipped -> "Skipped · ${item.skipReason ?: "Unavailable"}"
+                    item.status == DownloadStatus.QUEUED -> "Queued"
+                    item.status == DownloadStatus.ACTIVE -> buildActiveStatusText(item)
+                    item.status == DownloadStatus.MERGING -> "Merging audio and video..."
+                    item.status == DownloadStatus.SAVING -> "Saving... ${item.progressPercent}%"
+                    item.status == DownloadStatus.PAUSED -> "Paused · ${item.progressPercent}%"
+                    item.status == DownloadStatus.COMPLETED -> {
                         val sizeStr = item.finalSizeBytes?.let { formatBytes(it) }
                         if (sizeStr != null) "Completed · $sizeStr" else "Completed"
                     }
-                    DownloadStatus.FAILED -> item.errorMessage?.takeIf { it.isNotBlank() } ?: "Failed · Tap to retry"
+                    else -> item.errorMessage?.takeIf { it.isNotBlank() } ?: "Failed · Tap to retry"
                 }
 
                 Text(
                     text = statusText,
                     style = MaterialTheme.typography.bodyMedium.tabular(),
-                    color = if (item.status == DownloadStatus.FAILED) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                    color = when {
+                        isSkipped -> chips.warningText
+                        item.status == DownloadStatus.FAILED -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+
+                if (item.status == DownloadStatus.COMPLETED &&
+                    (item.sponsorBlockStatus == SponsorBlockStatus.UNAVAILABLE || item.sponsorBlockStatus == SponsorBlockStatus.FAILED)
+                ) {
+                    Spacer(Modifier.height(4.dp))
+                    val sbText = if (item.sponsorBlockStatus == SponsorBlockStatus.UNAVAILABLE) {
+                        "SponsorBlock unavailable"
+                    } else {
+                        "SponsorBlock failed"
+                    }
+                    PillChip(
+                        text = sbText,
+                        backgroundColor = chips.warningFill,
+                        contentColor = chips.warningText,
+                    )
+                }
 
                 if (item.isInActiveGroup()) {
                     Spacer(Modifier.height(8.dp))
@@ -500,10 +529,17 @@ private fun DownloadRowCard(
                             )
                         }
                         DownloadStatus.FAILED -> {
-                            DropdownMenuItem(
-                                text = { Text("Retry") },
-                                onClick = { menuExpanded = false; onRetry() },
-                            )
+                            if (item.isSkipped) {
+                                DropdownMenuItem(
+                                    text = { Text("Choose quality") },
+                                    onClick = { menuExpanded = false; onChooseQuality() },
+                                )
+                            } else {
+                                DropdownMenuItem(
+                                    text = { Text("Retry") },
+                                    onClick = { menuExpanded = false; onRetry() },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Delete") },
                                 onClick = { menuExpanded = false; onCancelOrDelete() },

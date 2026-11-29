@@ -7,12 +7,16 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.videodownloader.app.VideoDownloaderApp
+import com.videodownloader.app.data.engine.PlaylistStreamCache
+import com.videodownloader.app.data.engine.RouteResult
 import com.videodownloader.app.data.model.DownloadItem
 import com.videodownloader.app.data.model.DownloadStatus
+import com.videodownloader.app.data.model.FetchHandoff
 import com.videodownloader.app.data.storage.StoragePublisher
 import com.videodownloader.app.service.DownloadForegroundService
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 enum class DownloadFilter(val label: String) {
     ALL("All"),
@@ -24,6 +28,7 @@ enum class DownloadFilter(val label: String) {
 sealed class DownloadManagerEvent {
     data class ShowSnackbar(val message: String) : DownloadManagerEvent()
     data class RequestMediaDeletePermission(val itemId: String, val intentSender: IntentSender) : DownloadManagerEvent()
+    data class OpenChooseQuality(val fetchId: String) : DownloadManagerEvent()
 }
 
 class DownloadManagerViewModel(application: Application) : AndroidViewModel(application) {
@@ -114,6 +119,8 @@ class DownloadManagerViewModel(application: Application) : AndroidViewModel(appl
                     speedBytesPerSec = 0,
                     etaSeconds = null,
                     errorMessage = null,
+                    isSkipped = false,
+                    skipReason = null,
                     retryCount = item.retryCount + 1,
                 )
             )
@@ -121,6 +128,43 @@ class DownloadManagerViewModel(application: Application) : AndroidViewModel(appl
                 action = DownloadForegroundService.ACTION_START_QUEUE
             }
             runCatching { ContextCompat.startForegroundService(app, intent) }
+        }
+    }
+
+    fun chooseQualityForSkipped(item: DownloadItem) {
+        viewModelScope.launch {
+            val cached = PlaylistStreamCache.get(item.sourceUrl)
+            val fetched = if (cached != null) {
+                cached
+            } else {
+                val settings = runCatching { app.settingsRepository.settingsFlow.first() }.getOrNull()
+                when (val res = app.downloadRouter.fetch(
+                    url = item.sourceUrl,
+                    headers = item.headers,
+                    maxRetries = 1,
+                    multiAudioEnabled = settings?.multiAudioTrackEnabled ?: false,
+                    skipPlaylistUrlCheck = true,
+                    sponsorBlockEnabled = settings?.sponsorBlockEnabled ?: false,
+                )) {
+                    is RouteResult.Fetched -> {
+                        PlaylistStreamCache.put(item.sourceUrl, res.result)
+                        res.result
+                    }
+                    else -> null
+                }
+            }
+
+            if (fetched == null) {
+                _events.tryEmit(DownloadManagerEvent.ShowSnackbar("Couldn't read video streams"))
+                return@launch
+            }
+            val fetchId = UUID.randomUUID().toString()
+            app.fetchResultCache[fetchId] = FetchHandoff(
+                result = fetched,
+                replaceDownloadId = item.id,
+                playlistTitle = item.playlistTitle,
+            )
+            _events.tryEmit(DownloadManagerEvent.OpenChooseQuality(fetchId))
         }
     }
 

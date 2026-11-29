@@ -4,15 +4,13 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
-import com.videodownloader.app.data.model.FetchResult
-import com.videodownloader.app.data.model.RequestHeaders
-import com.videodownloader.app.data.model.StreamFormat
-import com.videodownloader.app.data.model.StreamKind
-import com.videodownloader.app.data.model.StreamSelection
+import com.videodownloader.app.data.model.*
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
 import org.schabi.newpipe.extractor.NewPipe
 import java.io.IOException
 import java.net.ConnectException
@@ -22,6 +20,7 @@ import kotlin.random.Random
 
 sealed class RouteResult {
     data class Fetched(val result: FetchResult) : RouteResult()
+    data class PlaylistDetected(val url: String, val headers: RequestHeaders) : RouteResult()
     object UnrecognizedLink : RouteResult()       // §7 "Couldn't recognize this link"
     object EmptyFormatList : RouteResult()        // §7 "No downloadable streams found"
     object NoInternet : RouteResult()             // §7 "No internet connection"
@@ -121,7 +120,7 @@ fun synthesizeMixStreams(
             val aCodec = formatFriendlyCodec(bestAudio.codec.substringAfter('/').trim(), bestAudio.container)
 
             StreamFormat(
-                id = "synth_${videoStream.id}+${bestAudio.id}",
+                id = "synth_${videoStream.id}:::${bestAudio.id}",
                 kind = StreamKind.MIX,
                 qualityLabel = "$cleanQuality (auto-merged)",
                 codec = "$vCodec · $aCodec",
@@ -251,6 +250,8 @@ class DownloadRouter(
         forceDirect: Boolean = false,
         maxRetries: Int = 2,
         multiAudioEnabled: Boolean = false,
+        skipPlaylistUrlCheck: Boolean = false,
+        sponsorBlockEnabled: Boolean = false,
         onRetry: ((attempt: Int, maxRetries: Int) -> Unit)? = null,
     ): RouteResult {
         if (!isNetworkAvailable()) {
@@ -261,18 +262,39 @@ class DownloadRouter(
             return synthesizeDirectMediaResult(url, headers)
         }
 
+        // 0. Playlist URL test before router (§2.5)
+        if (!skipPlaylistUrlCheck && PlaylistEngine.isPlaylistUrl(url)) {
+            return RouteResult.PlaylistDetected(url, headers)
+        }
+
         // 1. Contains .m3u8 or .mpd -> N_m3u8DL-RE -> fallback yt-dlp (1 attempt, no retry)
         if (containsManifest(url)) {
             return parseManifest(url, headers, multiAudioEnabled)
         }
 
-        // 2. Domain supported by NewPipe (unless Cookie/Authorization header present -> skip NewPipe)
-        if (!headers.hasAuthOrCookie() && isNewPipeSupported(url)) {
+        // 1b. Direct media URL (.mp4, .m4a, .webm, etc.) -> probe HTTP headers/Range directly first
+        if (isDirectMedia(url)) {
+            probeDirectMediaFallback(url, headers)?.let { return it }
+        }
+
+        // 2. Domain supported by NewPipe (unless Cookie/Auth OR SponsorBlock on YouTube -> skip NewPipe)
+        val skipNewPipeForSb = sponsorBlockEnabled && isYouTubeVideoUrl(url)
+        if (!headers.hasAuthOrCookie() && !skipNewPipeForSb && isNewPipeSupported(url)) {
             return parseNewPipeSupported(url, headers, multiAudioEnabled)
         }
 
-        // 3. Other domains (or NewPipe domain with Cookie/Auth) -> yt-dlp with Retry with Backoff
+        // 3. Other domains (or NewPipe domain with Cookie/Auth/SponsorBlock) -> yt-dlp with Retry with Backoff
         return parseWithYtDlpRetry(url, headers, maxRetries, multiAudioEnabled, onRetry)
+    }
+
+    fun isYouTubeVideoUrl(url: String): Boolean {
+        val uri = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        val isYt = host == "youtube.com" || host.endsWith(".youtube.com") || host == "youtu.be"
+        if (!isYt) return false
+        if (PlaylistEngine.isPlaylistUrl(url)) return false
+        return host == "youtu.be" || !uri.getQueryParameter("v").isNullOrBlank() ||
+            (uri.path ?: "").let { it.startsWith("/shorts/") || it.startsWith("/live/") || it.startsWith("/embed/") }
     }
 
     private suspend fun parseManifest(
@@ -406,6 +428,7 @@ class DownloadRouter(
 
             // Stop immediately on non-transient / permanent / offline / empty outcomes
             val msg = when (lastResult) {
+                is RouteResult.PlaylistDetected -> return lastResult
                 is RouteResult.PermanentError -> return lastResult
                 is RouteResult.NoInternet -> return lastResult
                 is RouteResult.ExpiredLink -> return lastResult
@@ -438,33 +461,34 @@ class DownloadRouter(
         return lastResult
     }
 
-    private fun probeDirectMediaFallback(url: String, headers: RequestHeaders): RouteResult? {
-        return runCatching {
-            val client = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
-                .followRedirects(true)
-                .build()
-            val req = okhttp3.Request.Builder().url(url).apply {
-                header("Range", "bytes=0-0")
-                headers.toHeaderMap().forEach { (k, v) -> header(k, v) }
-            }.build()
-            client.newCall(req).execute().use { resp ->
-                if (resp.code == 403 || resp.code == 410) {
-                    return RouteResult.ExpiredLink("HTTP ${resp.code}")
+    private suspend fun probeDirectMediaFallback(url: String, headers: RequestHeaders): RouteResult? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val client = okhttp3.OkHttpClient.Builder()
+                    .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                    .followRedirects(true)
+                    .build()
+                val req = okhttp3.Request.Builder().url(url).apply {
+                    header("Range", "bytes=0-0")
+                    headers.toHeaderMap().forEach { (k, v) -> header(k, v) }
+                }.build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 403 || resp.code == 410) {
+                        return@withContext RouteResult.ExpiredLink("HTTP ${resp.code}")
+                    }
+                    if (!resp.isSuccessful && resp.code != 206) return@withContext null
+                    val ct = resp.header("Content-Type").orEmpty().lowercase()
+                    if (ct.startsWith("text/html") || ct.startsWith("application/xhtml")) return@withContext null
+                    val totalLen = resp.header("Content-Range")
+                        ?.substringAfter('/')
+                        ?.trim()
+                        ?.toLongOrNull()
+                        ?: resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 1L }
+                    synthesizeDirectMediaResult(url, headers, totalLen)
                 }
-                if (!resp.isSuccessful && resp.code != 206) return null
-                val ct = resp.header("Content-Type").orEmpty().lowercase()
-                if (ct.startsWith("text/html") || ct.startsWith("application/xhtml")) return null
-                val totalLen = resp.header("Content-Range")
-                    ?.substringAfter('/')
-                    ?.trim()
-                    ?.toLongOrNull()
-                    ?: resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 1L }
-                synthesizeDirectMediaResult(url, headers, totalLen)
-            }
-        }.getOrNull()
-    }
+            }.getOrNull()
+        }
 
     private fun pickBestTerminalFailure(fallback: RouteResult, primary: RouteResult): RouteResult {
         if (!isNetworkAvailable()) return RouteResult.NoInternet
@@ -492,6 +516,261 @@ class DownloadRouter(
                 RouteResult.ExtractorError("Connection timed out")
             else -> classifyErrorMessage(e.message ?: e.toString())
         }
+    }
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    /**
+     * Unified execution pipeline for DownloadForegroundService (§2.5 Playlists, §4.11 SponsorBlock,
+     * §7 HTTP 403/410 transparent URL refresh while keeping .part/.journal progress).
+     */
+    suspend fun executeManagedDownload(
+        item: DownloadItem,
+        settings: AppSettings,
+        outputDir: String,
+        onSelectionUpdated: suspend (StreamSelection, String) -> Unit,
+        onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+        onMerging: (() -> Unit)? = null,
+    ): DownloadOutcome {
+        var activeSelection = item.selection
+        var activeContainer = item.outputContainer
+
+        // 1. Resolve playlist placeholder at download time (§2.5)
+        if (activeSelection.mix?.id == PLAYLIST_CHOICE_STREAM_ID) {
+            val choice = runCatching {
+                json.decodeFromString<PlaylistQualityChoice>(activeSelection.mix!!.directUrl)
+            }.getOrNull() ?: return DownloadOutcome.Skipped("No quality chosen")
+
+            var fetched = PlaylistStreamCache.get(item.sourceUrl)
+            if (fetched == null) {
+                var lastErr: RouteResult = RouteResult.ExtractorError("yt-dlp failed")
+                for (attempt in 1..3) {
+                    lastErr = try {
+                        withTimeout(YTDLP_PARSE_TIMEOUT_MS) {
+                            ytDlpEngine.extract(item.sourceUrl, item.headers)
+                        }
+                    } catch (e: Exception) {
+                        classifyException(e)
+                    }
+                    if (lastErr is RouteResult.Fetched && lastErr.hasStreams()) {
+                        val raw = lastErr.result.reportedStreamCount
+                        val synth = synthesizeMixStreams(
+                            lastErr.result.videoOnlyStreams,
+                            lastErr.result.audioOnlyStreams,
+                            lastErr.result.mixStreams,
+                            multiAudioEnabled = settings.multiAudioTrackEnabled,
+                        )
+                        fetched = lastErr.result.copy(mixStreams = synth, rawStreamCount = raw)
+                        PlaylistStreamCache.put(item.sourceUrl, fetched!!)
+                        break
+                    }
+                    if (lastErr is RouteResult.PermanentError || lastErr is RouteResult.EmptyFormatList || lastErr is RouteResult.NoInternet) {
+                        break
+                    }
+                    if (attempt < 3) delay(if (attempt == 1) 2000L else 5000L)
+                }
+                if (fetched == null) {
+                    return if (lastErr is RouteResult.PermanentError) {
+                        DownloadOutcome.Skipped("Video unavailable")
+                    } else {
+                        val errMsg = (lastErr as? RouteResult.ExtractorError)?.rawMessage ?: "Couldn't read video"
+                        DownloadOutcome.Failure(errMsg)
+                    }
+                }
+            }
+
+            val matched = PlaylistEngine.matchQualityToStreams(
+                choice = choice,
+                result = fetched!!,
+                multiAudioEnabled = settings.multiAudioTrackEnabled,
+            ) ?: return DownloadOutcome.Skipped("${choice.displayLabel} not available")
+
+            activeSelection = matched.copy(
+                includeChapters = item.selection.includeChapters,
+                includeThumbnail = item.selection.includeThumbnail,
+            )
+            activeContainer = inferOutputContainer(activeSelection)
+            onSelectionUpdated(activeSelection, activeContainer)
+        }
+
+        // 2. YouTube SponsorBlock path via yt-dlp (§4.11)
+        val sbSpec = resolveSponsorBlockFilters(
+            enabled = settings.sponsorBlockEnabled,
+            mode = settings.sponsorBlockMode,
+            customMap = settings.sponsorBlockCustom,
+        )
+        val hasSbWork = sbSpec.removeIds.isNotEmpty() || sbSpec.markIds.isNotEmpty()
+        if (hasSbWork && isYouTubeVideoUrl(item.sourceUrl) && activeSelection.mix?.id != PLAYLIST_CHOICE_STREAM_ID) {
+            val selector = buildYtDlpFormatSelector(activeSelection)
+            if (selector != null) {
+                val sbOutcome = ytDlpEngine.downloadYoutubeWithSponsorBlock(
+                    downloadId = item.id,
+                    videoPageUrl = item.sourceUrl,
+                    formatSelector = selector,
+                    outputContainer = activeContainer,
+                    headers = item.headers,
+                    outputDir = outputDir,
+                    threadCount = settings.threadCount,
+                    sbSpec = sbSpec,
+                    includeChapters = activeSelection.includeChapters,
+                    onProgress = onProgress,
+                )
+                if (sbOutcome.engineResult is EngineDownloadResult.Success) {
+                    return DownloadOutcome.Success(
+                        filePath = sbOutcome.engineResult.filePath,
+                        sponsorBlockStatus = sbOutcome.sponsorBlockStatus,
+                    )
+                }
+            }
+        }
+
+        // 3. Standard engine download + HTTP 403/410 transparent URL refresh (§7 resume recovery)
+        var outcome = startDownload(
+            downloadId = item.id,
+            title = item.title,
+            selection = activeSelection,
+            headers = item.headers,
+            outputDir = outputDir,
+            threadCount = settings.threadCount,
+            onProgress = onProgress,
+            onMerging = onMerging,
+        )
+
+        if (outcome is DownloadOutcome.Failure &&
+            isExpiredHttpError(outcome.message) &&
+            (item.sourceUrl.startsWith("http://", true) || item.sourceUrl.startsWith("https://", true))
+        ) {
+            Log.i(TAG, "HTTP 403/410 detected — refreshing stream URLs from ${item.sourceUrl}")
+            val refreshed = runCatching {
+                fetch(
+                    url = item.sourceUrl,
+                    headers = item.headers,
+                    maxRetries = 1,
+                    multiAudioEnabled = settings.multiAudioTrackEnabled,
+                    skipPlaylistUrlCheck = true,
+                    sponsorBlockEnabled = settings.sponsorBlockEnabled,
+                )
+            }.getOrNull()
+
+            if (refreshed is RouteResult.Fetched && refreshed.hasStreams()) {
+                val updatedSel = remapSelectionWithFreshUrls(activeSelection, refreshed.result)
+                val changedUrl = updatedSel.mix?.directUrl != activeSelection.mix?.directUrl ||
+                    updatedSel.video?.directUrl != activeSelection.video?.directUrl ||
+                    updatedSel.audio.firstOrNull()?.directUrl != activeSelection.audio.firstOrNull()?.directUrl
+                if (changedUrl) {
+                    activeSelection = updatedSel
+                    onSelectionUpdated(activeSelection, activeContainer)
+                    outcome = startDownload(
+                        downloadId = item.id,
+                        title = item.title,
+                        selection = activeSelection,
+                        headers = item.headers,
+                        outputDir = outputDir,
+                        threadCount = settings.threadCount,
+                        onProgress = onProgress,
+                        onMerging = onMerging,
+                    )
+                }
+            }
+        }
+
+        return outcome
+    }
+
+    private fun isExpiredHttpError(msg: String): Boolean {
+        val m = msg.lowercase()
+        return m.contains("403") || m.contains("410") || m.contains("forbidden")
+    }
+
+    private fun inferOutputContainer(sel: StreamSelection): String {
+        if (sel.audio.size > 1) return "mkv"
+        if (sel.mix != null) return sel.mix.container
+        if (sel.video != null && sel.audio.isNotEmpty()) {
+            val vOk = sel.video.container.equals("mp4", true) &&
+                !sel.video.codec.contains("av1", true) &&
+                !sel.video.codec.contains("av01", true) &&
+                !sel.video.codec.contains("vp9", true) &&
+                !sel.video.codec.contains("vp09", true)
+            val aOk = sel.audio.first().container.lowercase() in listOf("m4a", "aac", "mp4")
+            return if (vOk && aOk) "mp4" else "mkv"
+        }
+        return sel.video?.container ?: sel.audio.firstOrNull()?.container ?: "mp4"
+    }
+
+    private fun buildYtDlpFormatSelector(sel: StreamSelection): String? {
+        fun isRawYtDlpId(id: String): Boolean =
+            id.isNotBlank() &&
+                !id.startsWith("np_") &&
+                !id.startsWith("hls_") &&
+                !id.startsWith("rep_") &&
+                !id.startsWith("synth_") &&
+                !id.contains(":::")
+
+        if (sel.mix != null) {
+            val m = sel.mix
+            if (m.isSynthesized) {
+                val body = m.id.removePrefix("synth_")
+                val parts = body.split(":::")
+                if (parts.size == 2 && isRawYtDlpId(parts[0]) && isRawYtDlpId(parts[1])) {
+                    return "${parts[0]}+${parts[1]}"
+                }
+            } else if (isRawYtDlpId(m.id)) {
+                return m.id
+            }
+            val h = m.effectiveResolutionPx
+            return if (h > 0) "bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best" else "bestvideo+bestaudio/best"
+        }
+        if (sel.video != null && sel.audio.isNotEmpty()) {
+            val v = sel.video
+            val a = sel.audio.first()
+            return if (isRawYtDlpId(v.id) && isRawYtDlpId(a.id)) {
+                "${v.id}+${a.id}"
+            } else {
+                val h = v.effectiveResolutionPx
+                if (h > 0) "bestvideo[height<=${h}]+bestaudio/best" else "bestvideo+bestaudio/best"
+            }
+        }
+        if (sel.video != null) {
+            return if (isRawYtDlpId(sel.video.id)) sel.video.id
+            else if (sel.video.effectiveResolutionPx > 0) "bestvideo[height<=${sel.video.effectiveResolutionPx}]/bestvideo"
+            else "bestvideo"
+        }
+        if (sel.audio.isNotEmpty()) {
+            val a = sel.audio.first()
+            return if (isRawYtDlpId(a.id)) a.id else "bestaudio/best"
+        }
+        return null
+    }
+
+    private fun remapSelectionWithFreshUrls(old: StreamSelection, fresh: FetchResult): StreamSelection {
+        fun matchStream(target: StreamFormat, pool: List<StreamFormat>): StreamFormat? {
+            if (pool.isEmpty()) return null
+            return pool.firstOrNull { it.id == target.id }
+                ?: pool.firstOrNull {
+                    target.effectiveResolutionPx > 0 &&
+                        it.effectiveResolutionPx == target.effectiveResolutionPx &&
+                        it.container.equals(target.container, true)
+                }
+                ?: pool.minByOrNull { kotlin.math.abs(it.bitrateBps - target.bitrateBps) }
+        }
+
+        val freshMix = old.mix?.let { m ->
+            matchStream(m, fresh.mixStreams)?.let { matched ->
+                // Preserve exact original ID so .part/.journal chunk files align seamlessly
+                matched.copy(id = m.id)
+            }
+        }
+        val freshVideo = old.video?.let { v ->
+            matchStream(v, fresh.videoOnlyStreams)?.let { matched ->
+                matched.copy(id = v.id)
+            }
+        }
+        val freshAudio = old.audio.map { a ->
+            matchStream(a, fresh.audioOnlyStreams)?.let { matched ->
+                matched.copy(id = a.id)
+            } ?: a
+        }
+        return old.copy(mix = freshMix ?: old.mix, video = freshVideo ?: old.video, audio = freshAudio)
     }
 
     private fun synthesizeDirectMediaResult(
@@ -626,7 +905,9 @@ class DownloadRouter(
             selection.video != null && selection.audio.isNotEmpty() -> {
                 val vOk = selection.video.container.equals("mp4", true) &&
                     !selection.video.codec.contains("av1", true) &&
-                    !selection.video.codec.contains("vp9", true)
+                    !selection.video.codec.contains("av01", true) &&
+                    !selection.video.codec.contains("vp9", true) &&
+                    !selection.video.codec.contains("vp09", true)
                 val aOk = selection.audio.first().container.lowercase() in listOf("m4a", "aac", "mp4")
                 if (vOk && aOk) "mp4" else "mkv"
             }
@@ -654,6 +935,10 @@ sealed class EngineDownloadResult {
 }
 
 sealed class DownloadOutcome {
-    data class Success(val filePath: String) : DownloadOutcome()
+    data class Success(
+        val filePath: String,
+        val sponsorBlockStatus: SponsorBlockStatus = SponsorBlockStatus.NONE,
+    ) : DownloadOutcome()
+    data class Skipped(val reason: String) : DownloadOutcome()
     data class Failure(val message: String) : DownloadOutcome()
 }

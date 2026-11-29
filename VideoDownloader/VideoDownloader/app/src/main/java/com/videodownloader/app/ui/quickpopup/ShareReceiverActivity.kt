@@ -30,9 +30,14 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.videodownloader.app.MainActivity
 import com.videodownloader.app.VideoDownloaderApp
+import com.videodownloader.app.data.engine.PlaylistCheckResult
+import com.videodownloader.app.data.engine.PlaylistSessionState
 import com.videodownloader.app.data.engine.RouteResult
 import com.videodownloader.app.data.model.*
+import com.videodownloader.app.service.DownloadForegroundService
 import com.videodownloader.app.ui.components.rememberDownloadStarter
+import com.videodownloader.app.ui.playlist.PlaylistQueueHelper
+import com.videodownloader.app.ui.playlist.PlaylistSheet
 import com.videodownloader.app.ui.theme.LocalChipPalette
 import com.videodownloader.app.ui.theme.VideoDownloaderTheme
 import kotlinx.coroutines.launch
@@ -115,6 +120,9 @@ class ShareReceiverActivity : ComponentActivity() {
                 var routeError by remember { mutableStateOf<RouteResult?>(null) }
                 var isFetching by remember { mutableStateOf(false) }
                 var retryStatus by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+                var isPlaylistFlow by remember { mutableStateOf(false) }
+                var playlistCheckResult by remember { mutableStateOf<PlaylistCheckResult?>(null) }
+                var playlistSession by remember { mutableStateOf<PlaylistSessionState?>(null) }
                 var selectedTab by remember(settings.lastQuickTab) {
                     mutableStateOf(
                         if (settings.lastQuickTab == "AUDIO") QuickTab.AUDIO else QuickTab.VIDEO
@@ -134,6 +142,7 @@ class ShareReceiverActivity : ComponentActivity() {
                     isFetching = true
                     routeError = null
                     retryStatus = null
+                    isPlaylistFlow = com.videodownloader.app.data.engine.PlaylistEngine.isPlaylistUrl(url)
                     lifecycleScope.launch {
                         try {
                             val res = app.downloadRouter.fetch(
@@ -142,16 +151,38 @@ class ShareReceiverActivity : ComponentActivity() {
                                 forceDirect = forceDirect,
                                 maxRetries = 2,
                                 multiAudioEnabled = settings.multiAudioTrackEnabled,
+                                sponsorBlockEnabled = settings.sponsorBlockEnabled,
                                 onRetry = { attempt, max ->
                                     retryStatus = attempt to max
                                 }
                             )
                             when (res) {
+                                is RouteResult.PlaylistDetected -> {
+                                    isPlaylistFlow = true
+                                    val pCheck = app.playlistEngine.checkPlaylist(
+                                        url = res.url,
+                                        headers = RequestHeaders(),
+                                        maxRetries = 2,
+                                        onRetry = { a, m -> retryStatus = a to m },
+                                    )
+                                    playlistCheckResult = pCheck
+                                    if (pCheck is PlaylistCheckResult.Ready) {
+                                        val s = PlaylistSessionState(
+                                            info = pCheck.info,
+                                            headers = RequestHeaders(),
+                                            fromShare = true,
+                                        )
+                                        app.playlistSessions[s.id] = s
+                                        playlistSession = s
+                                    }
+                                }
                                 is RouteResult.Fetched -> {
+                                    isPlaylistFlow = false
                                     fetchResult = res.result
                                     routeError = null
                                 }
                                 else -> {
+                                    isPlaylistFlow = false
                                     fetchResult = null
                                     routeError = res
                                 }
@@ -202,7 +233,59 @@ class ShareReceiverActivity : ComponentActivity() {
                             "from $name"
                         }
 
-                        QuickDownloadSheet(
+                        if (isPlaylistFlow) {
+                            PlaylistSheet(
+                                origin = SheetOrigin.SHARE,
+                                sourceUrl = targetUrl,
+                                sourceLabel = sourceCaption,
+                                isChecking = isFetching,
+                                retryStatus = retryStatus,
+                                checkResult = playlistCheckResult,
+                                session = playlistSession,
+                                onDownload = { session, choice ->
+                                    lifecycleScope.launch {
+                                        val items = PlaylistQueueHelper.buildDownloadItemsFromSheet(session, choice)
+                                        PlaylistQueueHelper.enqueueItems(app, items)
+                                        val svcIntent = Intent(this@ShareReceiverActivity, DownloadForegroundService::class.java).apply {
+                                            action = DownloadForegroundService.ACTION_START_QUEUE
+                                        }
+                                        runCatching { androidx.core.content.ContextCompat.startForegroundService(this@ShareReceiverActivity, svcIntent) }
+                                        Toast.makeText(
+                                            this@ShareReceiverActivity,
+                                            "${items.size} videos added to downloads",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        finish()
+                                    }
+                                },
+                                onMoreOptions = { session ->
+                                    val intent = Intent(this@ShareReceiverActivity, MainActivity::class.java).apply {
+                                        putExtra("playlist_session_id", session.id)
+                                        putExtra("from_share", true)
+                                    }
+                                    moreOptionsLauncher.launch(intent)
+                                },
+                                onRetry = { runRouter(targetUrl) },
+                                onOpenInBrowser = {
+                                    val mainIntent = Intent(this@ShareReceiverActivity, MainActivity::class.java).apply {
+                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                        putExtra("browser_url", targetUrl)
+                                        putExtra("from_share_error", true)
+                                    }
+                                    startActivity(mainIntent)
+                                    finish()
+                                },
+                                onCheckUpdates = {
+                                    val mainIntent = Intent(this@ShareReceiverActivity, MainActivity::class.java).apply {
+                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                        putExtra("open_updates", true)
+                                    }
+                                    startActivity(mainIntent)
+                                    finish()
+                                },
+                                onDismiss = { finish() },
+                            )
+                        } else QuickDownloadSheet(
                             origin = SheetOrigin.SHARE,
                             fetchResult = fetchResult,
                             routeError = routeError,

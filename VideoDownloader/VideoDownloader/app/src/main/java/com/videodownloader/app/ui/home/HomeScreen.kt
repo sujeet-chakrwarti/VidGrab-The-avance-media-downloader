@@ -1,9 +1,14 @@
 package com.videodownloader.app.ui.home
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,6 +33,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -38,14 +44,19 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.videodownloader.app.R
 import com.videodownloader.app.data.engine.RouteResult
+import com.videodownloader.app.service.DownloadForegroundService
 import com.videodownloader.app.ui.components.AppHeaderIcon
 import com.videodownloader.app.ui.components.GradientButton
+import com.videodownloader.app.ui.playlist.PlaylistQueueHelper
+import com.videodownloader.app.ui.playlist.PlaylistSheet
+import com.videodownloader.app.ui.quickpopup.SheetOrigin
 import com.videodownloader.app.ui.theme.DarkRadialGlow
 import com.videodownloader.app.ui.theme.LightRadialGlow
 import com.videodownloader.app.ui.theme.LocalChipPalette
 import com.videodownloader.app.ui.theme.LocalIsDarkTheme
 import com.videodownloader.app.util.SimpleViewModelFactory
 import com.videodownloader.app.util.currentApp
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
@@ -53,14 +64,19 @@ fun HomeScreen(
     onFetched: (String) -> Unit,
     onOpenInBrowser: (String) -> Unit = {},
     onOpenUpdates: () -> Unit = {},
+    onOpenPlaylistFetchResults: (String) -> Unit = {},
+    onNavigateToDownloads: () -> Unit = {},
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
 ) {
     val app = currentApp()
     val viewModel: HomeViewModel = viewModel(
         factory = SimpleViewModelFactory {
-            HomeViewModel(it.downloadRouter, it.settingsRepository, it.fetchResultCache)
+            HomeViewModel(it, it.downloadRouter, it.playlistEngine, it.settingsRepository, it.fetchResultCache)
         }.also { SimpleViewModelFactory.appRef = app }
     )
     val state by viewModel.uiState.collectAsState()
+    val scope = rememberCoroutineScope()
+    val view = LocalView.current
     val clipboard = LocalClipboardManager.current
     val scrollState = rememberScrollState()
     val isDark = LocalIsDarkTheme.current
@@ -453,6 +469,56 @@ fun HomeScreen(
                     .padding(horizontal = 16.dp),
             )
         }
+
+        if (state.playlistSheetOpen) {
+            val host = runCatching { Uri.parse(state.playlistUrl).host.orEmpty() }.getOrDefault("")
+            PlaylistSheet(
+                origin = SheetOrigin.HOME,
+                sourceUrl = state.playlistUrl,
+                sourceLabel = "from ${host.removePrefix("www.").ifBlank { "Web" }}",
+                isChecking = state.playlistIsChecking,
+                retryStatus = state.retryStatus,
+                checkResult = state.playlistCheckResult,
+                session = state.playlistSession,
+                onDownload = { session, choice ->
+                    viewModel.dismissPlaylistSheet()
+                    scope.launch {
+                        val items = PlaylistQueueHelper.buildDownloadItemsFromSheet(session, choice)
+                        PlaylistQueueHelper.enqueueItems(app, items)
+                        val svcIntent = Intent(app, DownloadForegroundService::class.java).apply {
+                            action = DownloadForegroundService.ACTION_START_QUEUE
+                        }
+                        runCatching { ContextCompat.startForegroundService(app, svcIntent) }
+                        runCatching {
+                            val flag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                HapticFeedbackConstants.CONFIRM
+                            } else {
+                                HapticFeedbackConstants.LONG_PRESS
+                            }
+                            view.performHapticFeedback(flag)
+                        }
+                        val res = snackbarHostState.showSnackbar(
+                            message = "${items.size} videos added to downloads",
+                            actionLabel = "View",
+                            duration = SnackbarDuration.Long,
+                        )
+                        if (res == SnackbarResult.ActionPerformed) {
+                            onNavigateToDownloads()
+                        }
+                    }
+                },
+                onMoreOptions = { session ->
+                    viewModel.dismissPlaylistSheet()
+                    onOpenPlaylistFetchResults(session.id)
+                },
+                onRetry = { viewModel.onFetch(onSuccess = onFetched) },
+                onCheckUpdates = {
+                    viewModel.dismissPlaylistSheet()
+                    onOpenUpdates()
+                },
+                onDismiss = { viewModel.dismissPlaylistSheet() },
+            )
+        }
     }
 }
 
@@ -491,7 +557,8 @@ private fun HomeErrorCard(
             title = "No internet connection"
             body = "Check your connection and try again."
         }
-        is RouteResult.Fetched -> return
+        is RouteResult.Fetched,
+        is RouteResult.PlaylistDetected -> return
     }
 
     Surface(

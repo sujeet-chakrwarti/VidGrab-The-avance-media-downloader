@@ -10,8 +10,10 @@ import androidx.core.app.NotificationCompat
 import com.videodownloader.app.R
 import com.videodownloader.app.VideoDownloaderApp
 import com.videodownloader.app.data.engine.DownloadOutcome
+import com.videodownloader.app.data.model.AppSettings
 import com.videodownloader.app.data.model.DownloadItem
 import com.videodownloader.app.data.model.DownloadStatus
+import com.videodownloader.app.data.model.SponsorBlockStatus
 import com.videodownloader.app.data.notification.CHANNEL_DOWNLOAD_PROGRESS
 import com.videodownloader.app.data.notification.DownloadNotificationManager
 import com.videodownloader.app.data.storage.StoragePublisher
@@ -194,26 +196,27 @@ class DownloadForegroundService : Service() {
                 StoragePublisher.findStagedMediaFile(this@DownloadForegroundService, currentItem.id)
             } else null
 
-            val stagedMediaFile: File
-            if (existingStaged != null) {
+            val stagedMediaFile: File = if (existingStaged != null) {
                 // Clean any partial published entry before repeating Step 3
                 if (!currentItem.outputUri.isNullOrBlank()) {
                     StoragePublisher.deletePublishedUri(this@DownloadForegroundService, currentItem.outputUri)
                 }
-                stagedMediaFile = existingStaged
+                existingStaged
             } else {
                 // Step 1: Stage — download and optional remux into staging/{downloadId}
                 currentItem = currentItem.copy(status = DownloadStatus.ACTIVE, errorMessage = null)
                 app.downloadRepository.upsert(currentItem)
                 notifications.updateProgress(currentItem)
 
-                val outcome = app.downloadRouter.startDownload(
-                    downloadId = currentItem.id,
-                    title = currentItem.title,
-                    selection = currentItem.selection,
-                    headers = currentItem.headers,
+                val appSettings = runCatching { app.settingsRepository.settingsFlow.first() }.getOrNull() ?: AppSettings()
+                val outcome = app.downloadRouter.executeManagedDownload(
+                    item = currentItem,
+                    settings = appSettings,
                     outputDir = stagingDir.absolutePath,
-                    threadCount = threadCount,
+                    onSelectionUpdated = { newSelection, newContainer ->
+                        currentItem = currentItem.copy(selection = newSelection, outputContainer = newContainer)
+                        app.downloadRepository.upsert(currentItem)
+                    },
                     onProgress = { percent, speed, eta ->
                         if (!isFinished.get() && activeJobs.containsKey(currentItem.id)) {
                             val now = System.currentTimeMillis()
@@ -251,7 +254,26 @@ class DownloadForegroundService : Service() {
                         if (!f.exists() || f.length() <= 0L) {
                             throw Exception("Staged output file is empty")
                         }
-                        stagedMediaFile = f
+                        currentItem = currentItem.copy(sponsorBlockStatus = outcome.sponsorBlockStatus)
+                        f
+                    }
+                    is DownloadOutcome.Skipped -> {
+                        isFinished.set(true)
+                        activeJobs.remove(currentItem.id)
+                        notifications.cancel(currentItem.id.hashCode())
+                        val skippedItem = currentItem.copy(
+                            status = DownloadStatus.FAILED,
+                            isSkipped = true,
+                            skipReason = outcome.reason,
+                            errorMessage = "Skipped · ${outcome.reason}",
+                            speedBytesPerSec = 0L,
+                            etaSeconds = null,
+                        )
+                        app.downloadRepository.upsert(skippedItem)
+                        notifications.notifyFinished(skippedItem)
+                        checkPlaylistCompletion(skippedItem)
+                        StoragePublisher.deleteStagingDir(this@DownloadForegroundService, currentItem.id)
+                        return
                     }
                     is DownloadOutcome.Failure -> {
                         throw Exception(outcome.message)
@@ -314,6 +336,7 @@ class DownloadForegroundService : Service() {
             )
             app.downloadRepository.upsert(completedItem)
             notifications.notifyFinished(completedItem)
+            checkPlaylistCompletion(completedItem)
 
             // Step 5: Clean up staging directory after step 4
             StoragePublisher.deleteStagingDir(this@DownloadForegroundService, currentItem.id)
@@ -328,10 +351,12 @@ class DownloadForegroundService : Service() {
             activeJobs.remove(currentItem.id)
             notifications.cancel(currentItem.id.hashCode())
 
-            // Don't retry ENOSPC ("Not enough storage space")
-            val isNoSpace = e.message?.contains("Not enough storage space", ignoreCase = true) == true
+            // Don't retry ENOSPC or DRM-protected errors
+            val msgLower = e.message.orEmpty().lowercase()
+            val isNoSpace = msgLower.contains("not enough storage space")
+            val isDrm = msgLower.contains("drm-protected")
             val nextRetry = currentItem.retryCount + 1
-            if (isNoSpace || currentItem.retryCount >= 3) {
+            if (isNoSpace || isDrm || currentItem.retryCount >= 3) {
                 val failedItem = currentItem.copy(
                     status = DownloadStatus.FAILED,
                     errorMessage = e.message ?: "Download failed",
@@ -339,6 +364,7 @@ class DownloadForegroundService : Service() {
                 )
                 app.downloadRepository.upsert(failedItem)
                 notifications.notifyFinished(failedItem)
+                checkPlaylistCompletion(failedItem)
             } else {
                 val delayMs = when (nextRetry) {
                     1 -> 2000L
@@ -406,6 +432,32 @@ class DownloadForegroundService : Service() {
         }
 
         return sidecars
+    }
+
+    private suspend fun checkPlaylistCompletion(finishedItem: DownloadItem) {
+        val pid = finishedItem.playlistId ?: return
+        val app = application as VideoDownloaderApp
+        val allInPlaylist = app.downloadRepository.findByPlaylistId(pid)
+        if (allInPlaylist.isEmpty()) return
+        val anyRemaining = allInPlaylist.any {
+            it.status == DownloadStatus.QUEUED ||
+                it.status == DownloadStatus.ACTIVE ||
+                it.status == DownloadStatus.MERGING ||
+                it.status == DownloadStatus.SAVING ||
+                it.status == DownloadStatus.PAUSED
+        }
+        if (!anyRemaining) {
+            val saved = allInPlaylist.count { it.status == DownloadStatus.COMPLETED }
+            val skipped = allInPlaylist.count { it.status == DownloadStatus.FAILED && it.isSkipped }
+            val failed = allInPlaylist.count { it.status == DownloadStatus.FAILED && !it.isSkipped }
+            notifications.notifyPlaylistFinished(
+                playlistId = pid,
+                playlistTitle = finishedItem.playlistTitle ?: "Playlist",
+                savedCount = saved,
+                skippedCount = skipped,
+                failedCount = failed,
+            )
+        }
     }
 
     private suspend fun checkStop() {

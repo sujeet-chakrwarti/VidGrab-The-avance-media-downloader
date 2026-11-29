@@ -95,6 +95,8 @@ class DownloadNotificationManager(private val context: Context) {
 
     fun notifyFinished(item: DownloadItem) {
         manager.cancel(item.id.hashCode())
+        // Playlist items post no individual completion/failed notifications (§5, Design §11)
+        if (!item.playlistId.isNullOrBlank()) return
 
         when (item.status) {
             DownloadStatus.COMPLETED -> {
@@ -274,6 +276,44 @@ class DownloadNotificationManager(private val context: Context) {
 
     fun cancel(notificationId: Int) {
         manager.cancel(notificationId)
+    }
+
+    /** §5 & Design §11: Summary notification posted once when the final item of a playlist ends. */
+    fun notifyPlaylistFinished(
+        playlistId: String,
+        playlistTitle: String,
+        savedCount: Int,
+        skippedCount: Int,
+        failedCount: Int,
+    ) {
+        val openDownloads = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("open_downloads", true)
+        }
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            playlistId.hashCode(),
+            openDownloads,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val parts = buildList {
+            add("$savedCount saved")
+            if (skippedCount > 0) add("$skippedCount skipped")
+            if (failedCount > 0) add("$failedCount failed")
+        }
+        val body = "$playlistTitle · ${parts.joinToString(", ")}"
+        val notification = NotificationCompat.Builder(context, CHANNEL_DOWNLOAD_COMPLETE)
+            .setContentTitle("Playlist finished")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setColor(0xFF5B47FF.toInt())
+            .setAutoCancel(true)
+            .setContentIntent(contentIntent)
+            .build()
+        try {
+            manager.notify(("playlist_$playlistId").hashCode(), notification)
+        } catch (_: SecurityException) {}
     }
 
     private fun servicePendingIntent(requestCode: Int, intent: Intent): PendingIntent {

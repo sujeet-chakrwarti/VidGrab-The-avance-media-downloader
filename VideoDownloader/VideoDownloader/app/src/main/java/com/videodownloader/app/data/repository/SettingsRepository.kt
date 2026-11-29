@@ -8,8 +8,13 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.videodownloader.app.data.model.AppSettings
 import com.videodownloader.app.data.model.DEFAULT_THREAD_COUNT
 import com.videodownloader.app.data.model.SearchEngine
+import com.videodownloader.app.data.model.SponsorBlockAction
+import com.videodownloader.app.data.model.SponsorBlockCategory
+import com.videodownloader.app.data.model.SponsorBlockMode
+import com.videodownloader.app.data.model.defaultSponsorBlockCustom
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 private val Context.dataStore by preferencesDataStore(name = "settings")
 
@@ -24,6 +29,10 @@ class SettingsRepository(private val context: Context) {
         val SEARCH_ENGINE = stringPreferencesKey("search_engine")
         val LAST_QUICK_TAB = stringPreferencesKey("last_quick_tab")
         val NOTIFICATION_PROMPTED = booleanPreferencesKey("notification_prompted")
+        val BROWSER_BLOCK_ADS = booleanPreferencesKey("browser_block_ads")
+        val SPONSORBLOCK_ENABLED = booleanPreferencesKey("sponsorblock_enabled")
+        val SPONSORBLOCK_MODE = stringPreferencesKey("sponsorblock_mode")
+        val SPONSORBLOCK_CUSTOM = stringPreferencesKey("sponsorblock_custom")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -33,6 +42,10 @@ class SettingsRepository(private val context: Context) {
         } else {
             SearchEngine.GOOGLE
         }
+        val sbMode = prefs[Keys.SPONSORBLOCK_MODE]?.let { raw ->
+            runCatching { SponsorBlockMode.valueOf(raw) }.getOrNull()
+        } ?: SponsorBlockMode.RECOMMENDED
+        val sbCustom = parseSponsorBlockCustom(prefs[Keys.SPONSORBLOCK_CUSTOM])
         val versionName = runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
         }.getOrDefault("1.0.0")
@@ -46,7 +59,31 @@ class SettingsRepository(private val context: Context) {
             searchEngine = engine,
             lastQuickTab = prefs[Keys.LAST_QUICK_TAB] ?: "VIDEO",
             notificationPrompted = prefs[Keys.NOTIFICATION_PROMPTED] ?: false,
+            browserBlockAds = prefs[Keys.BROWSER_BLOCK_ADS] ?: true,
+            sponsorBlockEnabled = prefs[Keys.SPONSORBLOCK_ENABLED] ?: false,
+            sponsorBlockMode = sbMode,
+            sponsorBlockCustom = sbCustom,
         )
+    }
+
+    private fun parseSponsorBlockCustom(rawJson: String?): Map<SponsorBlockCategory, SponsorBlockAction> {
+        val base = defaultSponsorBlockCustom().toMutableMap()
+        if (rawJson.isNullOrBlank()) return base
+        return runCatching {
+            val obj = JSONObject(rawJson)
+            SponsorBlockCategory.entries.forEach { cat ->
+                val rawAction = obj.optString(cat.ytDlpId, "")
+                if (rawAction.isNotEmpty()) {
+                    val action = SponsorBlockAction.valueOf(rawAction)
+                    base[cat] = if (!cat.supportsRemove && action == SponsorBlockAction.REMOVE) {
+                        SponsorBlockAction.OFF
+                    } else {
+                        action
+                    }
+                }
+            }
+            base
+        }.getOrDefault(base)
     }
 
     suspend fun setDarkTheme(enabled: Boolean) {
@@ -77,6 +114,34 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setNotificationPrompted(prompted: Boolean) {
         context.dataStore.edit { it[Keys.NOTIFICATION_PROMPTED] = prompted }
+    }
+
+    suspend fun setBrowserBlockAds(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.BROWSER_BLOCK_ADS] = enabled }
+    }
+
+    suspend fun setSponsorBlockEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SPONSORBLOCK_ENABLED] = enabled }
+    }
+
+    suspend fun setSponsorBlockMode(mode: SponsorBlockMode) {
+        context.dataStore.edit { it[Keys.SPONSORBLOCK_MODE] = mode.name }
+    }
+
+    suspend fun setSponsorBlockCategoryAction(category: SponsorBlockCategory, action: SponsorBlockAction) {
+        val safeAction = if (!category.supportsRemove && action == SponsorBlockAction.REMOVE) {
+            SponsorBlockAction.OFF
+        } else {
+            action
+        }
+        context.dataStore.edit { prefs ->
+            val current = parseSponsorBlockCustom(prefs[Keys.SPONSORBLOCK_CUSTOM]).toMutableMap()
+            current[category] = safeAction
+            val obj = JSONObject()
+            current.forEach { (k, v) -> obj.put(k.ytDlpId, v.name) }
+            prefs[Keys.SPONSORBLOCK_CUSTOM] = obj.toString()
+            prefs[Keys.SPONSORBLOCK_MODE] = SponsorBlockMode.CUSTOM.name
+        }
     }
 
     /** Clears browser cookies, web storage, and cache (§4.7 Clear browsing data). */

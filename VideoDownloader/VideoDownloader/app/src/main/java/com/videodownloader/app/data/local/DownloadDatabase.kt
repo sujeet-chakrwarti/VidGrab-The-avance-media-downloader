@@ -5,6 +5,7 @@ import com.videodownloader.app.data.browser.CaptureKindConverter
 import com.videodownloader.app.data.browser.CapturedVideo
 import com.videodownloader.app.data.browser.CapturedVideoDao
 import com.videodownloader.app.data.model.DownloadStatus
+import com.videodownloader.app.data.model.SponsorBlockStatus
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -32,6 +33,11 @@ data class DownloadItemEntity(
     val retryCount: Int,
     val errorMessage: String?,
     val createdAtMillis: Long,
+    val playlistId: String? = null,
+    val playlistTitle: String? = null,
+    val isSkipped: Boolean = false,
+    val skipReason: String? = null,
+    val sponsorBlockStatus: SponsorBlockStatus = SponsorBlockStatus.NONE,
 )
 
 class Converters {
@@ -41,6 +47,13 @@ class Converters {
     @TypeConverter
     fun stringToStatus(value: String): DownloadStatus =
         runCatching { DownloadStatus.valueOf(value) }.getOrDefault(DownloadStatus.PAUSED)
+
+    @TypeConverter
+    fun sbStatusToString(status: SponsorBlockStatus): String = status.name
+
+    @TypeConverter
+    fun stringToSbStatus(value: String): SponsorBlockStatus =
+        runCatching { SponsorBlockStatus.valueOf(value) }.getOrDefault(SponsorBlockStatus.NONE)
 }
 
 @Dao
@@ -76,11 +89,20 @@ interface DownloadDao {
     /** On app relaunch, any item still marked ACTIVE or MERGING was killed mid-flight -> mark Paused (§7). */
     @Query("UPDATE download_items SET status = 'PAUSED', speedBytesPerSec = 0, etaSeconds = null WHERE status IN ('ACTIVE', 'MERGING')")
     suspend fun markStaleActiveAsPaused()
+
+    @Query("SELECT * FROM download_items WHERE playlistId = :playlistId ORDER BY createdAtMillis ASC")
+    suspend fun findByPlaylistId(playlistId: String): List<DownloadItemEntity>
+
+    @Query("UPDATE download_items SET selectionJson = :selectionJson WHERE id = :id")
+    suspend fun updateSelectionJson(id: String, selectionJson: String)
+
+    @Query("UPDATE download_items SET sponsorBlockStatus = :status WHERE id = :id")
+    suspend fun updateSponsorBlockStatus(id: String, status: SponsorBlockStatus)
 }
 
 @Database(
     entities = [DownloadItemEntity::class, CapturedVideo::class],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 @TypeConverters(Converters::class, CaptureKindConverter::class)

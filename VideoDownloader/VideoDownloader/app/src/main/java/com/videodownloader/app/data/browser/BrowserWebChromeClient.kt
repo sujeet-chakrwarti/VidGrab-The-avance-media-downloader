@@ -1,5 +1,7 @@
 package com.videodownloader.app.data.browser
 
+import android.os.Message
+import android.util.Log
 import android.view.View
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -10,12 +12,17 @@ import android.webkit.WebView
  * Custom WebChromeClient implementing:
  * - Fullscreen video overlay (Rule B13)
  * - Permission denial (Rule B9: camera, mic, location, notifications silently denied)
+ * - Multi-tab user-gesture onCreateWindow + Ad popup filtering (§3.11, §3.12, Rule B9)
  * - Load progress reporting
  */
 class BrowserWebChromeClient(
+    private val adBlocker: AdBlocker,
+    private val blockAdsProvider: () -> Boolean,
+    private val onPopupBlocked: () -> Unit,
+    private val onCreateNewTabWindow: (targetUrl: String?, resultMsg: Message?) -> Boolean,
     private val onProgressChanged: (Int) -> Unit,
     private val onTitleReceived: (String) -> Unit,
-    private val onShowFullscreen: (View, WebChromeClient.CustomViewCallback) -> Unit,
+    private val onShowFullscreen: (View, CustomViewCallback) -> Unit,
     private val onHideFullscreen: () -> Unit
 ) : WebChromeClient() {
 
@@ -57,22 +64,30 @@ class BrowserWebChromeClient(
         return true
     }
 
-    // Rule B9: Window popups load in same view only if user gesture
+    // Rule B9 & §3.11 & §3.12: Open new tab on user gesture unless target matches ad list
     override fun onCreateWindow(
         view: WebView?,
         isDialog: Boolean,
         isUserGesture: Boolean,
-        resultMsg: android.os.Message?
+        resultMsg: Message?
     ): Boolean {
-        if (isUserGesture && view != null) {
-            val href = view.handler?.obtainMessage()
-            view.requestFocusNodeHref(href)
-            val url = href?.data?.getString("url")
-            if (!url.isNullOrEmpty()) {
-                view.loadUrl(url)
-                return true
-            }
+        if (!isUserGesture || view == null) {
+            return false
         }
-        return false
+        val targetUrl = runCatching {
+            val hrefMsg = view.handler?.obtainMessage()
+            if (hrefMsg != null) {
+                view.requestFocusNodeHref(hrefMsg)
+                hrefMsg.data?.getString("url")
+            } else null
+        }.getOrNull()
+
+        if (!targetUrl.isNullOrBlank() && adBlocker.isAdPopupUrl(targetUrl, blockAdsProvider())) {
+            Log.i("VidGrabCounter", "ads.popup.blocked")
+            onPopupBlocked()
+            return false
+        }
+
+        return onCreateNewTabWindow(targetUrl, resultMsg)
     }
 }

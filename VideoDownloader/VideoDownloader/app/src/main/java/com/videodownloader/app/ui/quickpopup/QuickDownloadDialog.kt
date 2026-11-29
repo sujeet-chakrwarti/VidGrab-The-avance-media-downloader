@@ -49,7 +49,7 @@ import com.videodownloader.app.ui.theme.tabular
 
 enum class QuickTab { VIDEO, AUDIO }
 
-enum class SheetOrigin { SHARE, BROWSER, DETECTED }
+enum class SheetOrigin { SHARE, BROWSER, DETECTED, HOME }
 
 /**
  * Unified Quick Download bottom sheet shared by Share, Browser, and Detected (§4.4, §4.5, §4.9, Design §7).
@@ -487,7 +487,8 @@ fun QuickDownloadSheetContent(
                                 modifier = Modifier.heightIn(max = 260.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                items(videoStreams, key = { it.id }) { stream ->
+                                items(videoStreams.size, key = { idx -> "${videoStreams[idx].id}_$idx" }) { idx ->
+                                    val stream = videoStreams[idx]
                                     val isSelected = stream.id == selectedVideo?.id
                                     val isTop = stream == videoStreams.firstOrNull()
                                     val subtitleText = if (hasNoMixFallbackVideoOnly) {
@@ -547,7 +548,8 @@ fun QuickDownloadSheetContent(
                                     modifier = Modifier.heightIn(max = 220.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    items(audioStreams, key = { it.id }) { stream ->
+                                    items(audioStreams.size, key = { idx -> "${audioStreams[idx].id}_$idx" }) { idx ->
+                                        val stream = audioStreams[idx]
                                         val isSelected = stream.id == selectedAudio?.id
                                         val isTop = stream == audioStreams.firstOrNull()
                                         val containerLabel = formatAudioCodecLine(stream)
@@ -662,17 +664,17 @@ fun QuickDownloadSheetContent(
 }
 
 @Composable
-private fun QuickDownloadErrorSection(
+fun QuickDownloadErrorSection(
     origin: SheetOrigin,
     routeError: RouteResult,
-    isMediaOrManifestUrl: Boolean,
-    isNewPipeBrowserEntry: Boolean,
-    onOpenInBrowser: () -> Unit,
-    onReloadPage: () -> Unit,
+    isMediaOrManifestUrl: Boolean = false,
+    isNewPipeBrowserEntry: Boolean = false,
+    onOpenInBrowser: () -> Unit = {},
+    onReloadPage: () -> Unit = {},
     onRetry: () -> Unit,
-    onRetryWithCookies: () -> Unit,
-    onTryDirect: () -> Unit,
-    onCheckUpdates: () -> Unit,
+    onRetryWithCookies: () -> Unit = {},
+    onTryDirect: () -> Unit = {},
+    onCheckUpdates: () -> Unit = {},
     onClose: () -> Unit,
 ) {
     val chips = LocalChipPalette.current
@@ -680,6 +682,7 @@ private fun QuickDownloadErrorSection(
         SheetOrigin.SHARE -> !isMediaOrManifestUrl && routeError !is RouteResult.NoInternet
         SheetOrigin.DETECTED -> true
         SheetOrigin.BROWSER -> routeError is RouteResult.ExpiredLink
+        SheetOrigin.HOME -> !isMediaOrManifestUrl && routeError !is RouteResult.NoInternet
     }
 
     val browserHint = "Open the page in the browser and play the video. VidGrab will catch it."

@@ -13,7 +13,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -108,8 +110,14 @@ object StoragePublisher {
      */
     fun sanitizeFileName(rawTitle: String?, extension: String): String {
         val ext = extension.trim().trimStart('.').lowercase().ifBlank { "mp4" }
-        val rawBase = (rawTitle ?: "video")
-            .replace(Regex("[/\\\\:*?\"<>|\\x00-\\x1F\\x7F]"), "_")
+        val filtered = buildString {
+            (rawTitle ?: "video").forEach { ch ->
+                val isIllegal = ch in "/\\:*?\"<>|" || ch.code < 0x20 || ch.code == 0x7F
+                append(if (isIllegal) '_' else ch)
+            }
+        }
+        val rawBase = filtered
+            .replace(Regex("[\\u200B-\\u200F\\uFEFF]"), "")
             .trim()
             .trimStart('.')
             .trim()
@@ -118,10 +126,14 @@ object StoragePublisher {
             rawBase.dropLast(ext.length + 1)
         } else {
             rawBase
-        }.trim().trimStart('.').ifBlank { "video" }
+        }.trim().trimStart('.').trimEnd('.', ' ').ifBlank { "video" }
 
         val maxBaseLen = (120 - ext.length - 1).coerceAtLeast(1)
-        val clippedBase = strippedBase.take(maxBaseLen).trimEnd()
+        var clippedBase = strippedBase.take(maxBaseLen)
+        if (clippedBase.isNotEmpty() && Character.isHighSurrogate(clippedBase.last())) {
+            clippedBase = clippedBase.dropLast(1)
+        }
+        clippedBase = clippedBase.trimEnd('.', ' ').ifBlank { "video" }
         return "$clippedBase.$ext"
     }
 
@@ -151,12 +163,13 @@ object StoragePublisher {
     fun isPickedFolderAvailable(context: Context, treeUriString: String?): Boolean {
         if (treeUriString.isNullOrBlank()) return false
         val treeUri = runCatching { Uri.parse(treeUriString) }.getOrNull() ?: return false
+        if (!DocumentsContract.isTreeUri(treeUri)) return false
         val hasGrant = context.contentResolver.persistedUriPermissions.any {
             it.uri == treeUri && it.isReadPermission && it.isWritePermission
         }
         if (!hasGrant) return false
         val doc = runCatching { DocumentFile.fromTreeUri(context, treeUri) }.getOrNull() ?: return false
-        return doc.exists() && doc.isDirectory && doc.canWrite()
+        return runCatching { doc.exists() && doc.isDirectory && doc.canWrite() }.getOrDefault(false)
     }
 
     /** Human-readable folder name for Settings display (§2.4, Design §9). */
@@ -226,7 +239,7 @@ object StoragePublisher {
             val uniqueName = pickUniqueSafName(treeDoc, sanitizedName)
             val baseName = uniqueName.substringBeforeLast('.')
 
-            val mainDoc = treeDoc.createFile(mime, uniqueName)
+            val mainDoc = createSafDocument(context, treeDoc, mime, uniqueName)
                 ?: throw IOException("Couldn't create output file in picked folder")
 
             try {
@@ -467,8 +480,56 @@ object StoragePublisher {
         return names
     }
 
+    private fun createSafDocument(
+        context: Context,
+        treeDoc: DocumentFile,
+        mime: String,
+        uniqueName: String,
+    ): DocumentFile? {
+        val ext = uniqueName.substringAfterLast('.', "").lowercase()
+        val base = if (ext.isNotEmpty()) uniqueName.substringBeforeLast('.') else uniqueName
+        val mappedExt = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+
+        val candidates = buildList {
+            add(mime to uniqueName)
+            if (mime != "application/octet-stream") {
+                add("application/octet-stream" to uniqueName)
+            }
+            if (ext.isNotEmpty() && mappedExt?.equals(ext, ignoreCase = true) == true) {
+                add(mime to base)
+            }
+            add("*/*" to uniqueName)
+            val asciiSafe = uniqueName.replace(Regex("[^a-zA-Z0-9._ ()-]"), "_").ifBlank { "download.$ext" }
+            if (asciiSafe != uniqueName) {
+                add("application/octet-stream" to asciiSafe)
+            }
+        }.distinct()
+
+        for ((candidateMime, candidateName) in candidates) {
+            val doc = runCatching { treeDoc.createFile(candidateMime, candidateName) }.getOrNull()
+                ?: runCatching {
+                    val createdUri = DocumentsContract.createDocument(
+                        context.contentResolver,
+                        treeDoc.uri,
+                        candidateMime,
+                        candidateName,
+                    )
+                    createdUri?.let { DocumentFile.fromSingleUri(context, it) }
+                }.getOrNull()
+
+            if (doc != null) {
+                val createdName = doc.name
+                if (ext.isNotEmpty() && createdName != null && !createdName.endsWith(".$ext", ignoreCase = true)) {
+                    runCatching { doc.renameTo(uniqueName) }
+                }
+                return doc
+            }
+        }
+        return null
+    }
+
     private fun pickUniqueSafName(dir: DocumentFile, desiredName: String): String {
-        val existing = dir.listFiles().mapNotNull { it.name }.toSet()
+        val existing = runCatching { dir.listFiles().mapNotNull { it.name }.toSet() }.getOrDefault(emptySet())
         return pickUniqueName(desiredName, existing)
     }
 

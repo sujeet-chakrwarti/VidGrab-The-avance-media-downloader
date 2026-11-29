@@ -2,20 +2,24 @@ package com.videodownloader.app.ui.browser
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
-import android.util.Log
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
 import android.view.View
 import android.webkit.WebChromeClient
+import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.videodownloader.app.VideoDownloaderApp
 import com.videodownloader.app.data.browser.BrowserSession
-import com.videodownloader.app.data.browser.BrowserWebChromeClient
-import com.videodownloader.app.data.browser.BrowserWebViewClient
+import com.videodownloader.app.data.browser.BrowserTabState
 import com.videodownloader.app.data.browser.CapturedVideo
+import com.videodownloader.app.data.browser.ClosedTabUndoSnapshot
 import com.videodownloader.app.data.engine.RouteResult
 import com.videodownloader.app.data.model.FetchResult
 import com.videodownloader.app.data.model.RequestHeaders
@@ -23,6 +27,9 @@ import com.videodownloader.app.data.model.SearchEngine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 data class BrowserQuickSheetState(
     val isOpen: Boolean = false,
@@ -43,7 +50,33 @@ enum class BrowserErrorType {
     INVALID_CERTIFICATE
 }
 
+data class BrowserTabCardUi(
+    val tabId: String,
+    val url: String,
+    val host: String,
+    val title: String,
+    val isStartPage: Boolean,
+    val isActive: Boolean,
+    val thumbnail: Bitmap?,
+)
+
+@Serializable
+private data class SavedTabRecord(
+    val tabId: String,
+    val url: String = "",
+    val title: String = "",
+    val openerTabId: String? = null,
+    val isDesktopSite: Boolean = false,
+)
+
+sealed interface BrowserSnackbarAction {
+    data class Plain(val message: String) : BrowserSnackbarAction
+    data class UndoTab(val message: String) : BrowserSnackbarAction
+    data class UndoAllTabs(val message: String) : BrowserSnackbarAction
+}
+
 data class BrowserUiState(
+    val activeTabId: String = "",
     val url: String = "",
     val title: String = "",
     val isLoading: Boolean = false,
@@ -51,6 +84,11 @@ data class BrowserUiState(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val isDesktopMode: Boolean = false,
+    val blockAdsEnabled: Boolean = true,
+    val blockedOnPage: Int = 0,
+    val tabCount: Int = 1,
+    val tabs: List<BrowserTabCardUi> = emptyList(),
+    val isTabSwitcherOpen: Boolean = false,
     val error: BrowserErrorType? = null,
     val errorMessage: String? = null,
     val sessionEntries: List<CapturedVideo> = emptyList(),
@@ -67,8 +105,10 @@ class BrowserViewModel(
     private val app = application as VideoDownloaderApp
     private val dao = app.capturedVideoDao
     private val settingsRepo = app.settingsRepository
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val json = Json { ignoreUnknownKeys = true }
 
-    val session = BrowserSession(application)
+    val session = BrowserSession(application, app.adBlocker)
 
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
@@ -78,8 +118,11 @@ class BrowserViewModel(
 
     private var initialUrlHandled = false
 
-    private val _snackbarEvent = MutableSharedFlow<String>(extraBufferCapacity = 8)
-    val snackbarEvent: SharedFlow<String> = _snackbarEvent.asSharedFlow()
+    private val _snackbarEvent = MutableSharedFlow<BrowserSnackbarAction>(extraBufferCapacity = 8)
+    val snackbarEvent: SharedFlow<BrowserSnackbarAction> = _snackbarEvent.asSharedFlow()
+
+    private var pendingUndoTab: ClosedTabUndoSnapshot? = null
+    private var pendingUndoAll: Pair<List<ClosedTabUndoSnapshot>, String>? = null
 
     var fullscreenCustomView: View? = null
         private set
@@ -92,10 +135,19 @@ class BrowserViewModel(
         viewModelScope.launch {
             settingsRepo.settingsFlow.collect { settings ->
                 currentEngine = settings.searchEngine
+                session.syncBlockAdsPref(settings.browserBlockAds)
+                _uiState.update { it.copy(blockAdsEnabled = settings.browserBlockAds) }
             }
         }
 
-        // §3.4: Observe entries belonging to the current browser session (newest first, max 30)
+        app.onTrimMemoryListener = { _ ->
+            mainHandler.post {
+                session.trimLiveTabsToActiveOnly()
+                syncUiFromSession()
+            }
+        }
+
+        // §3.4 & §3.11: Session-wide detected video observation across all tabs
         observeSessionJob = viewModelScope.launch {
             dao.observeBySessionId(session.sessionId).collect { entries ->
                 _uiState.update {
@@ -107,94 +159,193 @@ class BrowserViewModel(
             }
         }
 
-        session.webView.webViewClient = BrowserWebViewClient(
-            detector = session.detector,
-            userAgentProvider = { session.currentUserAgent },
-            onPageUrlChanged = { newUrl ->
-                session.currentUrl = newUrl
-                savedStateHandle["browser_url"] = newUrl
-                _uiState.update {
-                    it.copy(
-                        url = newUrl,
-                        canGoBack = session.webView.canGoBack(),
-                        canGoForward = session.webView.canGoForward(),
-                        error = null,
-                        errorMessage = null
-                    )
+        session.callbacks = object : BrowserSession.TabEventCallbacks {
+            override fun onActiveTabStateUpdated() {
+                mainHandler.post {
+                    syncUiFromSession()
+                    persistTabsToSavedState()
                 }
-            },
-            onPageTitleChanged = { title ->
-                _uiState.update { it.copy(title = title) }
-            },
-            onLoadingStateChanged = { loading ->
-                _uiState.update {
-                    it.copy(
-                        isLoading = loading,
-                        canGoBack = session.webView.canGoBack(),
-                        canGoForward = session.webView.canGoForward()
-                    )
+            }
+
+            override fun onTabsChanged() {
+                mainHandler.post {
+                    syncUiFromSession()
+                    persistTabsToSavedState()
                 }
-            },
-            onSslErrorEncountered = {
-                _uiState.update { it.copy(error = BrowserErrorType.INVALID_CERTIFICATE) }
-            },
-            onBlockedSchemeEncountered = {
+            }
+
+            override fun onAdBlocked(tabId: String) {
+                mainHandler.post {
+                    if (tabId == session.activeTabId) {
+                        _uiState.update {
+                            it.copy(blockedOnPage = session.getActiveTab()?.blockedOnPage ?: it.blockedOnPage)
+                        }
+                    }
+                }
+            }
+
+            override fun onPopupBlocked() {
+                mainHandler.post {
+                    _uiState.update {
+                        it.copy(blockedOnPage = session.getActiveTab()?.blockedOnPage ?: it.blockedOnPage)
+                    }
+                }
+            }
+
+            override fun onPopupRedirectRejected(tabId: String, openerTabId: String?) {
+                mainHandler.post {
+                    val opener = openerTabId?.let { id -> session.tabs.firstOrNull { it.tabId == id } }
+                    opener?.let { it.blockedOnPage++ }
+                    session.closeTab(tabId, createBlankIfLast = true)
+                    syncUiFromSession()
+                }
+            }
+
+            override fun onCreateNewTabWindow(fromTabId: String, targetUrl: String?, resultMsg: Message?): Boolean {
+                if (session.tabs.size >= BrowserSession.MAX_TABS) {
+                    // §3.11: At 10 tabs, a page asking for a new window loads in the current tab with no message
+                    if (!targetUrl.isNullOrBlank()) {
+                        session.activeWebView()?.loadUrl(targetUrl)
+                        return true
+                    }
+                    return false
+                }
+                val newTab = session.addNewTab(
+                    initialUrl = targetUrl.orEmpty(),
+                    openerTabId = fromTabId,
+                    activate = true,
+                    pendingPopupFirstNav = true,
+                ) ?: return false
+
+                val newWebView = session.ensureWebViewFor(newTab)
+                val transport = resultMsg?.obj as? WebView.WebViewTransport
+                if (transport != null) {
+                    transport.webView = newWebView
+                    resultMsg.sendToTarget()
+                }
+                _uiState.update { it.copy(isAddressEditing = false, isTabSwitcherOpen = false) }
+                syncUiFromSession()
+                persistTabsToSavedState()
+                return true
+            }
+
+            override fun onPageStarted(tabId: String, newUrl: String) {
+                mainHandler.post {
+                    if (tabId == session.activeTabId) {
+                        syncUiFromSession(clearErrors = true)
+                    } else {
+                        syncTabCardsOnly()
+                    }
+                    persistTabsToSavedState()
+                }
+            }
+
+            override fun onPageTitle(tabId: String, title: String) {
+                mainHandler.post {
+                    if (tabId == session.activeTabId) {
+                        _uiState.update { it.copy(title = title) }
+                    }
+                    syncTabCardsOnly()
+                    persistTabsToSavedState()
+                }
+            }
+
+            override fun onLoadingChanged(tabId: String, loading: Boolean) {
+                mainHandler.post {
+                    if (tabId == session.activeTabId) {
+                        val active = session.getActiveTab()
+                        _uiState.update {
+                            it.copy(
+                                isLoading = loading,
+                                canGoBack = active?.canGoBack ?: false,
+                                canGoForward = active?.canGoForward ?: false,
+                            )
+                        }
+                    }
+                }
+            }
+
+            override fun onProgressChanged(tabId: String, progress: Int) {
+                mainHandler.post {
+                    if (tabId == session.activeTabId) {
+                        _uiState.update { it.copy(progress = progress) }
+                    }
+                }
+            }
+
+            override fun onSslError() {
+                mainHandler.post {
+                    _uiState.update { it.copy(error = BrowserErrorType.INVALID_CERTIFICATE) }
+                }
+            }
+
+            override fun onBlockedScheme() {
                 emitSnackbar("Blocked a link that tries to open another app")
-            },
-            onPageErrorEncountered = { _, desc ->
-                val isOffline = !isOnline()
-                _uiState.update {
-                    it.copy(
-                        error = if (isOffline) BrowserErrorType.OFFLINE else BrowserErrorType.PAGE_ERROR,
-                        errorMessage = desc
-                    )
+            }
+
+            override fun onPageError(tabId: String, errorCode: Int, description: String) {
+                mainHandler.post {
+                    if (tabId == session.activeTabId) {
+                        val isOffline = !isOnline()
+                        _uiState.update {
+                            it.copy(
+                                error = if (isOffline) BrowserErrorType.OFFLINE else BrowserErrorType.PAGE_ERROR,
+                                errorMessage = description
+                            )
+                        }
+                    }
                 }
             }
-        )
 
-        session.webView.webChromeClient = BrowserWebChromeClient(
-            onProgressChanged = { progress ->
-                _uiState.update { it.copy(progress = progress) }
-            },
-            onTitleReceived = { title ->
-                _uiState.update { it.copy(title = title) }
-            },
-            onShowFullscreen = { view, callback ->
-                fullscreenCustomView = view
-                customViewCallback = callback
-                _uiState.update { it.copy(isFullscreen = true) }
-            },
-            onHideFullscreen = {
-                fullscreenCustomView = null
-                customViewCallback?.onCustomViewHidden()
-                customViewCallback = null
-                _uiState.update { it.copy(isFullscreen = false) }
+            override fun onShowFullscreen(view: View, callback: WebChromeClient.CustomViewCallback) {
+                mainHandler.post {
+                    fullscreenCustomView = view
+                    customViewCallback = callback
+                    _uiState.update { it.copy(isFullscreen = true) }
+                }
             }
-        )
 
-        // Rule B14: WebView never writes files itself
-        session.webView.setDownloadListener { url, _, _, mimetype, contentLength ->
-            val mt = mimetype?.lowercase() ?: ""
-            if (mt.startsWith("video/") || mt.startsWith("audio/") ||
-                mt.contains("mpegurl") || mt.contains("dash+xml")
-            ) {
-                session.detector.onContentTypeDetected(
-                    url = url,
-                    contentType = mt,
-                    contentLength = contentLength,
-                    topFrameUrl = _uiState.value.url
-                )
-            } else {
-                Log.i("VidGrabCounter", "download.blocked")
+            override fun onHideFullscreen() {
+                mainHandler.post {
+                    fullscreenCustomView = null
+                    customViewCallback?.onCustomViewHidden()
+                    customViewCallback = null
+                    _uiState.update { it.copy(isFullscreen = false) }
+                }
+            }
+
+            override fun onNonMediaDownloadBlocked() {
                 emitSnackbar("VidGrab only downloads video and audio")
             }
         }
 
-        // Restore URL after process death if SavedStateHandle has one (§3.6)
-        savedStateHandle.get<String>("browser_url")?.takeIf { it.isNotBlank() }?.let { saved ->
-            initialUrlHandled = true
-            _uiState.update { it.copy(isAddressEditing = false) }
-            session.webView.loadUrl(saved)
+        // Restore tabs after process death if SavedStateHandle has them (§3.11)
+        val savedTabsJson = savedStateHandle.get<String>("browser_tabs_json")
+        val savedActiveId = savedStateHandle.get<String>("browser_active_tab_id")
+        if (!savedTabsJson.isNullOrBlank()) {
+            val records = runCatching { json.decodeFromString<List<SavedTabRecord>>(savedTabsJson) }.getOrNull().orEmpty()
+            if (records.isNotEmpty()) {
+                initialUrlHandled = true
+                val skeletonTabs = records.map { r ->
+                    BrowserTabState(
+                        tabId = r.tabId,
+                        url = r.url,
+                        title = r.title,
+                        openerTabId = r.openerTabId,
+                        isDesktopSite = r.isDesktopSite,
+                        adBlockGeneration = session.adBlockGeneration,
+                    )
+                }
+                session.restoreSkeletonTabs(skeletonTabs, savedActiveId)
+                _uiState.update { it.copy(isAddressEditing = session.getActiveTab()?.url.isNullOrBlank()) }
+                syncUiFromSession()
+            } else {
+                session.ensureInitialTab()
+                syncUiFromSession()
+            }
+        } else {
+            session.ensureInitialTab()
+            syncUiFromSession()
         }
     }
 
@@ -209,6 +360,101 @@ class BrowserViewModel(
 
     fun setAddressEditing(editing: Boolean) {
         _uiState.update { it.copy(isAddressEditing = editing) }
+    }
+
+    fun openTabSwitcher() {
+        session.captureThumbnailForActiveTab()
+        syncTabCardsOnly()
+        _uiState.update { it.copy(isTabSwitcherOpen = true, isAddressEditing = false) }
+    }
+
+    fun closeTabSwitcher() {
+        _uiState.update { it.copy(isTabSwitcherOpen = false) }
+    }
+
+    fun newTab() {
+        if (session.tabs.size >= BrowserSession.MAX_TABS) {
+            emitSnackbar("Tab limit reached. Close a tab to open another.")
+            return
+        }
+        val created = session.addNewTab(initialUrl = "", openerTabId = null, activate = true) ?: return
+        _uiState.update {
+            it.copy(
+                isTabSwitcherOpen = false,
+                isAddressEditing = true,
+                error = null,
+                errorMessage = null,
+            )
+        }
+        syncUiFromSession()
+        persistTabsToSavedState()
+    }
+
+    fun selectTab(tabId: String) {
+        session.switchToTab(tabId)
+        val active = session.getActiveTab()
+        _uiState.update {
+            it.copy(
+                isTabSwitcherOpen = false,
+                isAddressEditing = active?.url.isNullOrBlank(),
+                error = null,
+                errorMessage = null,
+            )
+        }
+        syncUiFromSession()
+        persistTabsToSavedState()
+    }
+
+    fun closeTabFromSwitcher(tabId: String) {
+        val undo = session.closeTab(tabId, createBlankIfLast = true)
+        pendingUndoTab = undo
+        pendingUndoAll = null
+        syncUiFromSession()
+        persistTabsToSavedState()
+        if (undo != null) {
+            viewModelScope.launch {
+                _snackbarEvent.emit(BrowserSnackbarAction.UndoTab("Tab closed"))
+            }
+        }
+    }
+
+    fun closeAllTabsFromSwitcher() {
+        pendingUndoAll = session.replaceAllTabsWithFreshStartPage()
+        pendingUndoTab = null
+        _uiState.update { it.copy(isTabSwitcherOpen = false, isAddressEditing = true) }
+        syncUiFromSession()
+        persistTabsToSavedState()
+        viewModelScope.launch {
+            _snackbarEvent.emit(BrowserSnackbarAction.UndoAllTabs("All tabs closed"))
+        }
+    }
+
+    fun undoClosedTab() {
+        val snap = pendingUndoTab ?: return
+        pendingUndoTab = null
+        session.restoreClosedTab(snap)
+        val active = session.getActiveTab()
+        _uiState.update { it.copy(isAddressEditing = active?.url.isNullOrBlank()) }
+        syncUiFromSession()
+        persistTabsToSavedState()
+    }
+
+    fun undoCloseAllTabs() {
+        val (snaps, prevActiveId) = pendingUndoAll ?: return
+        pendingUndoAll = null
+        session.restoreAllClosedTabs(snaps, prevActiveId)
+        val active = session.getActiveTab()
+        _uiState.update { it.copy(isAddressEditing = active?.url.isNullOrBlank()) }
+        syncUiFromSession()
+        persistTabsToSavedState()
+    }
+
+    fun toggleBlockAds() {
+        val next = !session.blockAdsEnabled
+        viewModelScope.launch { settingsRepo.setBrowserBlockAds(next) }
+        session.updateBlockAds(next)
+        _uiState.update { it.copy(blockAdsEnabled = next) }
+        syncUiFromSession()
     }
 
     fun openQuickSheetForEntry(
@@ -283,6 +529,10 @@ class BrowserViewModel(
             currentEngine.buildSearchUrl(trimmed)
         }
 
+        val active = session.ensureInitialTab()
+        active.url = urlToLoad
+        persistTabsToSavedState()
+
         if (!isOnline()) {
             _uiState.update {
                 it.copy(
@@ -294,44 +544,67 @@ class BrowserViewModel(
             return
         }
 
-        _uiState.update { it.copy(error = null, errorMessage = null) }
-        session.webView.loadUrl(urlToLoad)
+        _uiState.update { it.copy(error = null, errorMessage = null, url = urlToLoad) }
+        session.ensureWebViewFor(active).loadUrl(urlToLoad)
     }
 
     fun recordManualPageFetch(pageUrl: String, result: FetchResult) {
         session.detector.recordFetchedPageEntry(pageUrl, result)
     }
 
+    /**
+     * §3.11 Back order:
+     * fullscreen -> sheet/tab switcher -> tab history -> if more tabs remain, close current tab to opener/MRU ->
+     * on last tab's first page returns false so BrowserScreen closes.
+     */
     fun goBack(): Boolean {
         if (_uiState.value.isFullscreen) {
             exitFullscreen()
             return true
         }
-        if (session.webView.canGoBack()) {
-            session.webView.goBack()
+        if (_uiState.value.isTabSwitcherOpen) {
+            closeTabSwitcher()
+            return true
+        }
+        val active = session.getActiveTab()
+        val wv = active?.webView
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+            return true
+        }
+        if (session.tabs.size > 1 && active != null) {
+            session.closeTab(active.tabId, createBlankIfLast = false)
+            _uiState.update { it.copy(isAddressEditing = session.getActiveTab()?.url.isNullOrBlank()) }
+            syncUiFromSession()
+            persistTabsToSavedState()
             return true
         }
         return false
     }
 
     fun goForward() {
-        if (session.webView.canGoForward()) {
-            session.webView.goForward()
+        val wv = session.activeWebView() ?: return
+        if (wv.canGoForward()) {
+            wv.goForward()
         }
     }
 
     fun reload() {
+        val active = session.getActiveTab() ?: return
         if (!isOnline()) {
             _uiState.update { it.copy(error = BrowserErrorType.OFFLINE) }
             return
         }
         _uiState.update { it.copy(error = null, errorMessage = null) }
-        session.webView.reload()
+        active.blockedOnPage = 0
+        syncUiFromSession()
+        active.webView?.reload()
     }
 
     fun toggleDesktopMode() {
-        val newMode = session.toggleDesktopMode()
+        val newMode = session.toggleActiveDesktopMode()
         _uiState.update { it.copy(isDesktopMode = newMode) }
+        persistTabsToSavedState()
     }
 
     fun exitFullscreen() {
@@ -343,12 +616,77 @@ class BrowserViewModel(
 
     fun emitSnackbar(message: String) {
         viewModelScope.launch {
-            _snackbarEvent.emit(message)
+            _snackbarEvent.emit(BrowserSnackbarAction.Plain(message))
         }
+    }
+
+    private fun syncUiFromSession(clearErrors: Boolean = false) {
+        val active = session.getActiveTab()
+        val cardList = buildTabCardList()
+        _uiState.update { state ->
+            state.copy(
+                activeTabId = active?.tabId.orEmpty(),
+                url = active?.url.orEmpty(),
+                title = active?.title.orEmpty(),
+                canGoBack = active?.canGoBack ?: false,
+                canGoForward = active?.canGoForward ?: false,
+                isDesktopMode = active?.isDesktopSite ?: false,
+                blockAdsEnabled = session.blockAdsEnabled,
+                blockedOnPage = active?.blockedOnPage ?: 0,
+                tabCount = session.tabs.size.coerceAtLeast(1),
+                tabs = cardList,
+                error = if (clearErrors) null else state.error,
+                errorMessage = if (clearErrors) null else state.errorMessage,
+            )
+        }
+    }
+
+    private fun syncTabCardsOnly() {
+        val cardList = buildTabCardList()
+        _uiState.update { it.copy(tabCount = session.tabs.size.coerceAtLeast(1), tabs = cardList) }
+    }
+
+    private fun buildTabCardList(): List<BrowserTabCardUi> {
+        return session.tabs.map { tab ->
+            val isStart = tab.url.isBlank()
+            val host = runCatching { Uri.parse(tab.url).host.orEmpty() }.getOrDefault("")
+            val displayTitle = when {
+                isStart -> "New tab"
+                tab.title.isNotBlank() -> tab.title
+                host.isNotBlank() -> host
+                else -> tab.url
+            }
+            BrowserTabCardUi(
+                tabId = tab.tabId,
+                url = tab.url,
+                host = host,
+                title = displayTitle,
+                isStartPage = isStart,
+                isActive = tab.tabId == session.activeTabId,
+                thumbnail = tab.thumbnail,
+            )
+        }
+    }
+
+    fun persistTabsToSavedState() {
+        val records = session.tabs.map { t ->
+            SavedTabRecord(
+                tabId = t.tabId,
+                url = t.url,
+                title = t.title,
+                openerTabId = t.openerTabId,
+                isDesktopSite = t.isDesktopSite,
+            )
+        }
+        savedStateHandle["browser_tabs_json"] = json.encodeToString(records)
+        savedStateHandle["browser_active_tab_id"] = session.activeTabId
     }
 
     override fun onCleared() {
         super.onCleared()
+        if (app.onTrimMemoryListener != null) {
+            app.onTrimMemoryListener = null
+        }
         observeSessionJob?.cancel()
         session.destroy()
     }

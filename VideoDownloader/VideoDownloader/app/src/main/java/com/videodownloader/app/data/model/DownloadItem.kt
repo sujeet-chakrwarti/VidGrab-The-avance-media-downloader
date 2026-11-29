@@ -23,4 +23,9 @@ data class DownloadItem(
     val retryCount: Int = 0,
     val errorMessage: String? = null,
     val createdAtMillis: Long = System.currentTimeMillis(),
+    val playlistId: String? = null,
+    val playlistTitle: String? = null,
+    val isSkipped: Boolean = false,
+    val skipReason: String? = null,
+    val sponsorBlockStatus: SponsorBlockStatus = SponsorBlockStatus.NONE,
 )

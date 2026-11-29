@@ -1,14 +1,18 @@
 package com.videodownloader.app
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import androidx.room.Room
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.videodownloader.app.data.browser.AdBlocker
 import com.videodownloader.app.data.browser.CapturedVideoDao
 import com.videodownloader.app.data.engine.DownloadRouter
 import com.videodownloader.app.data.engine.FfmpegRemuxer
 import com.videodownloader.app.data.engine.N3u8DlEngine
 import com.videodownloader.app.data.engine.NewPipeEngine
+import com.videodownloader.app.data.engine.PlaylistEngine
+import com.videodownloader.app.data.engine.PlaylistSessionState
 import com.videodownloader.app.data.engine.YtDlpEngine
 import com.videodownloader.app.data.local.DownloadDatabase
 import com.videodownloader.app.data.model.FetchHandoff
@@ -37,13 +41,23 @@ class VideoDownloaderApp : Application() {
         private set
     lateinit var downloadRouter: DownloadRouter
         private set
+    lateinit var playlistEngine: PlaylistEngine
+        private set
+    lateinit var ytDlpEngine: YtDlpEngine
+        private set
     lateinit var updateManager: com.videodownloader.app.data.update.UpdateManager
+        private set
+    lateinit var adBlocker: AdBlocker
         private set
     val capturedVideoDao: CapturedVideoDao
         get() = database.capturedVideoDao()
 
+    @Volatile
+    var onTrimMemoryListener: ((Int) -> Unit)? = null
+
     /** In-memory hand-off from Home or Quick Download -> Fetch Results screen (§4.3, Design §7). */
     val fetchResultCache = mutableMapOf<String, FetchHandoff>()
+    val playlistSessions = mutableMapOf<String, PlaylistSessionState>()
 
     private val _globalSnackbars = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val globalSnackbars = _globalSnackbars.asSharedFlow()
@@ -61,16 +75,22 @@ class VideoDownloaderApp : Application() {
         registerNotificationChannels(this)
 
         database = Room.databaseBuilder(this, DownloadDatabase::class.java, "downloads.db")
-            .addMigrations(MIGRATION_2_3)
+            .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
             .fallbackToDestructiveMigration()
             .build()
         downloadRepository = DownloadRepository(database.downloadDao())
         settingsRepository = SettingsRepository(this)
         updateManager = com.videodownloader.app.data.update.UpdateManager(this)
+        adBlocker = AdBlocker.get(this)
 
-        val ytDlpEngine = YtDlpEngine(this)
+        applicationScope.launch(Dispatchers.IO) {
+            adBlocker.initAsync()
+        }
+
+        ytDlpEngine = YtDlpEngine(this)
         val n3u8Engine = N3u8DlEngine(this)
         val newPipeEngine = NewPipeEngine(this)
+        playlistEngine = PlaylistEngine(this, ytDlpEngine)
         downloadRouter = DownloadRouter(this, ytDlpEngine, n3u8Engine, FfmpegRemuxer(this), newPipeEngine)
 
         applicationScope.launch(Dispatchers.IO) {
@@ -109,6 +129,13 @@ class VideoDownloaderApp : Application() {
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            onTrimMemoryListener?.invoke(level)
+        }
+    }
+
     companion object {
         private val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -127,6 +154,16 @@ class VideoDownloaderApp : Application() {
                 db.execSQL("ALTER TABLE detected_videos ADD COLUMN childKeys TEXT")
                 db.execSQL("ALTER TABLE detected_videos ADD COLUMN resolvedAt INTEGER")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_detected_videos_sessionId ON detected_videos(sessionId)")
+            }
+        }
+
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE download_items ADD COLUMN playlistId TEXT")
+                db.execSQL("ALTER TABLE download_items ADD COLUMN playlistTitle TEXT")
+                db.execSQL("ALTER TABLE download_items ADD COLUMN isSkipped INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE download_items ADD COLUMN skipReason TEXT")
+                db.execSQL("ALTER TABLE download_items ADD COLUMN sponsorBlockStatus TEXT NOT NULL DEFAULT 'NONE'")
             }
         }
     }

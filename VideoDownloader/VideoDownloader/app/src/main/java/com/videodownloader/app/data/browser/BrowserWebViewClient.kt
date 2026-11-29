@@ -14,13 +14,20 @@ import android.webkit.WebViewClient
 
 /**
  * Custom WebViewClient implementing:
+ * - Ad Blocker interception before Network Observer (§3.12, Rule B1, Rule B16)
  * - Network observer via shouldInterceptRequest (Rule B1: classify and return null)
  * - Page group tracking on onPageStarted and doUpdateVisitedHistory (§3.4)
  * - Safe navigation (Rule B9: never call proceed() on SSL errors, block intent/market/tel/mailto/file/content)
  */
 class BrowserWebViewClient(
     private val detector: MediaDetector,
+    private val adBlocker: AdBlocker,
+    private val blockAdsProvider: () -> Boolean,
     private val userAgentProvider: () -> String = { "" },
+    private val onAdBlocked: () -> Unit = {},
+    private val isPopupPendingFirstNav: () -> Boolean = { false },
+    private val onPopupFirstNavCleared: () -> Unit = {},
+    private val onPopupAdNavRejected: () -> Unit = {},
     private val onPageUrlChanged: (String) -> Unit,
     private val onPageTitleChanged: (String) -> Unit,
     private val onLoadingStateChanged: (Boolean) -> Unit,
@@ -37,9 +44,22 @@ class BrowserWebViewClient(
         request: WebResourceRequest
     ): WebResourceResponse? {
         val requestUrl = request.url?.toString() ?: return null
-        val method = request.method ?: "GET"
         val topUrl = currentUrl
 
+        // §3.12 / Rule B16: Ad blocker checks eligibility before detector; blocked requests never reach detector
+        if (adBlocker.shouldBlockRequest(
+                requestUrl = requestUrl,
+                isForMainFrame = request.isForMainFrame,
+                topFrameUrl = topUrl,
+                blockAdsEnabled = blockAdsProvider(),
+            )
+        ) {
+            Log.i("VidGrabCounter", "ads.blocked")
+            onAdBlocked()
+            return adBlocker.empty204Response()
+        }
+
+        val method = request.method ?: "GET"
         val headers = augmentHeaders(
             request = request,
             requestUrl = requestUrl,
@@ -59,6 +79,7 @@ class BrowserWebViewClient(
     }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+        val url = request.url?.toString().orEmpty()
         val scheme = request.url?.scheme?.lowercase() ?: return true
 
         // Rule B9: Block intent:, market:, tel:, mailto:, file:, content:
@@ -68,12 +89,30 @@ class BrowserWebViewClient(
             return true
         }
 
+        if (isPopupPendingFirstNav() && request.isForMainFrame) {
+            if (adBlocker.isAdPopupUrl(url, blockAdsProvider())) {
+                Log.i("VidGrabCounter", "ads.popup.blocked")
+                onPopupAdNavRejected()
+                return true
+            }
+            onPopupFirstNavCleared()
+        }
+
         return false
     }
 
     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
         super.onPageStarted(view, url, favicon)
         val validUrl = url ?: ""
+        if (isPopupPendingFirstNav() && validUrl.isNotBlank()) {
+            if (adBlocker.isAdPopupUrl(validUrl, blockAdsProvider())) {
+                Log.i("VidGrabCounter", "ads.popup.blocked")
+                view.stopLoading()
+                onPopupAdNavRejected()
+                return
+            }
+            onPopupFirstNavCleared()
+        }
         currentUrl = validUrl
         onPageUrlChanged(validUrl)
         onLoadingStateChanged(true)

@@ -159,9 +159,11 @@ class NewPipeEngine(private val appContext: Context) {
         onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
     ): EngineDownloadResult = withContext(Dispatchers.IO) {
         try {
-            val downloadUrl = stream.directUrl
-            if (downloadUrl.isBlank()) {
-                return@withContext EngineDownloadResult.Failure("No direct URL available for this stream")
+            val downloadUrl = stream.directUrl.trim()
+            if (!downloadUrl.startsWith("http://", ignoreCase = true) &&
+                !downloadUrl.startsWith("https://", ignoreCase = true)
+            ) {
+                return@withContext EngineDownloadResult.Failure("Invalid direct URL for this stream")
             }
 
             val outDir = File(outputDir)
@@ -173,19 +175,27 @@ class NewPipeEngine(private val appContext: Context) {
             val finalFile = File(outDir, "dl_${downloadId}_${partType}_${safeId}.$ext")
 
             val defaultUa = if (downloadUrl.contains("googlevideo.com")) {
-                if (downloadUrl.contains("c=ANDROID")) {
-                    "com.google.android.youtube/19.29.37 (Linux; U; Android 14; en_US) gzip"
-                } else {
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                when {
+                    downloadUrl.contains("c=IOS") ->
+                        "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
+                    downloadUrl.contains("c=ANDROID") ->
+                        "com.google.android.youtube/19.29.37 (Linux; U; Android 14; en_US) gzip"
+                    else ->
+                        headers.userAgent?.ifBlank { null }
+                            ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                 }
             } else {
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
             }
-            val userAgent = headers.userAgent?.ifBlank { null } ?: defaultUa
+            val userAgent = if (downloadUrl.contains("googlevideo.com")) defaultUa else (headers.userAgent?.ifBlank { null } ?: defaultUa)
+
+            val partFile = File(outDir, "dl_${downloadId}_${partType}_${safeId}.part")
+            val journalFile = File(outDir, "dl_${downloadId}_${partType}_${safeId}.journal")
 
             // Step 1: Probe total length and check Range support using a 0-0 range request
             var totalContentLength = stream.estimatedSizeBytes ?: -1L
             var supportsRange = false
+            var terminalHttpCode: Int? = null
 
             try {
                 val probeReq = okhttp3.Request.Builder()
@@ -203,30 +213,47 @@ class NewPipeEngine(private val appContext: Context) {
                     .build()
 
                 httpClient.newCall(probeReq).execute().use { probeResp ->
-                    if (probeResp.code == 206) {
-                        supportsRange = true
-                        val cr = probeResp.header("Content-Range")
-                        val lengthFromCr = cr?.substringAfterLast('/')?.trim()?.toLongOrNull()
-                        if (lengthFromCr != null && lengthFromCr > 0) {
-                            totalContentLength = lengthFromCr
+                    when {
+                        probeResp.code == 403 || probeResp.code == 410 -> {
+                            terminalHttpCode = probeResp.code
                         }
-                    } else if (probeResp.isSuccessful) {
-                        val cl = probeResp.body?.contentLength() ?: -1L
-                        if (cl > 0) totalContentLength = cl
+                        probeResp.code == 206 -> {
+                            supportsRange = true
+                            val cr = probeResp.header("Content-Range")
+                            val lengthFromCr = cr?.substringAfterLast('/')?.trim()?.toLongOrNull()
+                            if (lengthFromCr != null && lengthFromCr > 0) {
+                                totalContentLength = lengthFromCr
+                            }
+                        }
+                        probeResp.isSuccessful -> {
+                            supportsRange = probeResp.header("Accept-Ranges").equals("bytes", ignoreCase = true)
+                            val cl = probeResp.body?.contentLength() ?: -1L
+                            if (cl > 0) totalContentLength = cl
+                        }
                     }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Range probe failed: ${e.message}")
             }
 
+            if (terminalHttpCode != null) {
+                return@withContext EngineDownloadResult.Failure("HTTP $terminalHttpCode: Forbidden")
+            }
+
             // Already completed?
-            if (finalFile.exists() && finalFile.length() > 0 && totalContentLength > 0 && finalFile.length() >= totalContentLength) {
+            if (finalFile.exists() && finalFile.length() > 0 && (totalContentLength <= 0 || finalFile.length() >= totalContentLength)) {
                 onProgress(100, 0L, 0L)
                 return@withContext EngineDownloadResult.Success(finalFile.absolutePath)
             }
 
-            val partFile = File(outDir, "dl_${downloadId}_${partType}_${safeId}.part")
-            val journalFile = File(outDir, "dl_${downloadId}_${partType}_${safeId}.journal")
+            // Prevent HTTP 416 / corrupt zero gaps when resuming across non-Range or size-changed fallback
+            if ((!supportsRange || totalContentLength <= 256 * 1024L) && journalFile.exists()) {
+                runCatching { journalFile.delete() }
+                runCatching { partFile.delete() }
+            }
+            if (supportsRange && totalContentLength > 0 && partFile.exists() && !journalFile.exists() && partFile.length() >= totalContentLength) {
+                runCatching { partFile.delete() }
+            }
 
             val workerCount = threadCount.coerceIn(1, 32)
             val sliceSize = 1024 * 1024L // 1MB burst slices to bypass YouTube CDN TCP rate-limiting

@@ -12,6 +12,10 @@ data class FetchResultsUiState(
     val selection: StreamSelection = StreamSelection(),
     val multiAudioEnabled: Boolean = false,
     val startWithAudioExpanded: Boolean = false,
+    val playlistSessionId: String? = null,
+    val playlistEntryId: String? = null,
+    val replaceDownloadId: String? = null,
+    val playlistTitle: String? = null,
 )
 
 class FetchResultsViewModel : ViewModel() {
@@ -42,6 +46,10 @@ class FetchResultsViewModel : ViewModel() {
             selection = initialSelection,
             multiAudioEnabled = multiAudioEnabled,
             startWithAudioExpanded = fromAudio,
+            playlistSessionId = handoff.playlistSessionId,
+            playlistEntryId = handoff.playlistEntryId,
+            replaceDownloadId = handoff.replaceDownloadId,
+            playlistTitle = handoff.playlistTitle,
         )
     }
 
@@ -98,7 +106,7 @@ class FetchResultsViewModel : ViewModel() {
         val result = state.result ?: return null
         if (!state.selection.isValid) return null
         return DownloadItem(
-            id = UUID.randomUUID().toString(),
+            id = state.replaceDownloadId ?: UUID.randomUUID().toString(),
             title = result.pageTitle ?: result.sourceUrl,
             thumbnailUrl = result.thumbnailUrl,
             sourceUrl = result.sourceUrl,
@@ -107,6 +115,9 @@ class FetchResultsViewModel : ViewModel() {
             status = DownloadStatus.QUEUED,
             outputContainer = pickContainer(state.selection),
             durationMs = result.durationMs,
+            playlistTitle = state.playlistTitle,
+            isSkipped = false,
+            skipReason = null,
         )
     }
 

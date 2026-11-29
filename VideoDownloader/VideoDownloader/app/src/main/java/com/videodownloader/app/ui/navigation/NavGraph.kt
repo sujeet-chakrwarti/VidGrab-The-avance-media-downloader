@@ -11,6 +11,14 @@ sealed class Screen(val route: String) {
     object Detected : Screen("detected")
     object Settings : Screen("settings")
     object Updates : Screen("updates")
+    object SponsorBlock : Screen("sponsorblock")
+    object SponsorBlockMoreOptions : Screen("sponsorblock_more")
+    object PlaylistFetchResults : Screen("playlist_fetch_results/{sessionId}") {
+        fun createRoute(sessionId: String) = "playlist_fetch_results/$sessionId"
+    }
+    object VideoWiseQuality : Screen("video_wise_quality/{sessionId}") {
+        fun createRoute(sessionId: String) = "video_wise_quality/$sessionId"
+    }
     object Browser : Screen("browser?url={url}") {
         fun createRoute(url: String = ""): String {
             val encoded = try { URLEncoder.encode(url, "UTF-8") } catch (_: Exception) { url }

@@ -56,6 +56,10 @@ class MediaDetector(
     // Child manifest keys resolved in this browser session (§3.3 rule 5)
     private val sessionChildKeys = ConcurrentHashMap.newKeySet<String>()
 
+    // Keys explicitly rejected by V5 Rule B6 (< 300 KB) so DOM play signals don't re-add them
+    private val tinyRejectedKeys = ConcurrentHashMap.newKeySet<String>()
+    private val pendingThresholdKeys = ConcurrentHashMap.newKeySet<String>()
+
     // Page metadata cache: pageUrl -> Pair(title, posterUrl)
     private val pageMetadata = ConcurrentHashMap<String, Pair<String?, String?>>()
 
@@ -251,9 +255,9 @@ class MediaDetector(
             return
         }
 
-        // Rule 5: Known child of a manifest already resolved in this browser session -> ignore
+        // Rule 5: Known child of a manifest already resolved in this browser session or < 300 KB -> ignore
         val requestKey = generateKey(requestUrl)
-        if (sessionChildKeys.contains(requestKey)) {
+        if (sessionChildKeys.contains(requestKey) || tinyRejectedKeys.contains(requestKey)) {
             return
         }
 
@@ -270,15 +274,15 @@ class MediaDetector(
             return
         }
 
-        // Rule 7: Path ends in video extensions -> FILE
+        // Rule 7: Path ends in video extensions -> verify >= 300 KB (V5 Rule B6) before FILE capture
         if (VIDEO_EXTENSIONS.any { pathLower.endsWith(it) }) {
-            recordCapture(requestUrl, CaptureKind.FILE, headers, cleanPageGroup, host)
+            probeFileOrAudioThreshold(requestUrl, CaptureKind.FILE, headers, cleanPageGroup, host)
             return
         }
 
-        // Rule 8: Path ends in audio extensions -> AUDIO
+        // Rule 8: Path ends in audio extensions -> verify >= 300 KB (V5 Rule B6) before AUDIO capture
         if (AUDIO_EXTENSIONS.any { pathLower.endsWith(it) }) {
-            recordCapture(requestUrl, CaptureKind.AUDIO, headers, cleanPageGroup, host)
+            probeFileOrAudioThreshold(requestUrl, CaptureKind.AUDIO, headers, cleanPageGroup, host)
             return
         }
 
@@ -320,7 +324,10 @@ class MediaDetector(
             else -> return
         }
 
-        if ((kind == CaptureKind.FILE || kind == CaptureKind.AUDIO) && contentLength in 1L..299_999L) return
+        if ((kind == CaptureKind.FILE || kind == CaptureKind.AUDIO) && contentLength in 1L..299_999L) {
+            tinyRejectedKeys += generateKey(url)
+            return
+        }
 
         recordCapture(
             url = url,
@@ -350,22 +357,39 @@ class MediaDetector(
         if (src.isNotEmpty() && (src.startsWith("http://") || src.startsWith("https://"))) {
             val uri = try { Uri.parse(src) } catch (_: Exception) { null }
             val host = uri?.host?.lowercase() ?: ""
+            val srcKey = generateKey(src)
             if (host.isNotEmpty() &&
                 !detectPolicy.isIgnored(host) &&
                 !isSegmentUrl(src, uri?.path ?: "") &&
-                !sessionChildKeys.contains(generateKey(src))
+                !sessionChildKeys.contains(srcKey) &&
+                !tinyRejectedKeys.contains(srcKey)
             ) {
                 val kind = if (isAudio) CaptureKind.AUDIO else CaptureKind.FILE
-                recordCapture(
-                    url = src,
-                    kind = kind,
-                    headers = emptyMap(),
-                    pageUrl = cleanPageGroup,
-                    host = host,
-                    poster = posterUrl.ifBlank { null },
-                    duration = durationMs.takeIf { it > 0 },
-                    mediaTitle = mediaTitle.ifBlank { null },
-                )
+                scope.launch {
+                    val probedSize = runCatching {
+                        withTimeout(2500) {
+                            val req = Request.Builder().url(src).header("Range", "bytes=0-0").get().build()
+                            httpClient.newCall(req).execute().use { resp ->
+                                parseProbeSize(resp.header("Content-Range") ?: resp.header("Content-Length"))
+                            }
+                        }
+                    }.getOrNull()
+                    if (probedSize != null && probedSize in 1L..299_999L) {
+                        tinyRejectedKeys += srcKey
+                        return@launch
+                    }
+                    recordCapture(
+                        url = src,
+                        kind = kind,
+                        headers = emptyMap(),
+                        pageUrl = cleanPageGroup,
+                        host = host,
+                        poster = posterUrl.ifBlank { null },
+                        duration = durationMs.takeIf { it > 0 },
+                        sizeBytes = probedSize,
+                        mediaTitle = mediaTitle.ifBlank { null },
+                    )
+                }
                 return
             }
         }
@@ -503,7 +527,10 @@ class MediaDetector(
                         val clHeader = resp.header("Content-Range") ?: resp.header("Content-Length")
                         val size = parseProbeSize(clHeader)
 
-                        if (size != null && size in 1L..299_999L) return@withTimeout
+                        if (size != null && size in 1L..299_999L) {
+                            tinyRejectedKeys += generateKey(url)
+                            return@withTimeout
+                        }
 
                         val kind = when {
                             ct.startsWith("video/") -> CaptureKind.FILE
@@ -522,6 +549,44 @@ class MediaDetector(
             } catch (_: Exception) {
             } finally {
                 activeProbes.decrementAndGet()
+            }
+        }
+    }
+
+    private fun probeFileOrAudioThreshold(
+        url: String,
+        knownKind: CaptureKind,
+        headers: Map<String, String>,
+        pageUrl: String,
+        host: String,
+    ) {
+        val key = generateKey(url)
+        if (tinyRejectedKeys.contains(key) || !pendingThresholdKeys.add(key)) return
+
+        scope.launch {
+            try {
+                val probedSize = runCatching {
+                    withTimeout(3000) {
+                        val reqBuilder = Request.Builder().url(url).get()
+                        headers.forEach { (k, v) ->
+                            if (!k.equals("range", ignoreCase = true)) {
+                                reqBuilder.header(k, v)
+                            }
+                        }
+                        reqBuilder.header("Range", "bytes=0-0")
+                        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                            parseProbeSize(resp.header("Content-Range") ?: resp.header("Content-Length"))
+                        }
+                    }
+                }.getOrNull()
+
+                if (probedSize != null && probedSize in 1L..299_999L) {
+                    tinyRejectedKeys += key
+                    return@launch
+                }
+                recordCapture(url, knownKind, headers, pageUrl, host, sizeBytes = probedSize)
+            } finally {
+                pendingThresholdKeys.remove(key)
             }
         }
     }
@@ -554,6 +619,9 @@ class MediaDetector(
     ) {
         val key = if (kind == CaptureKind.PAGE) pageUrl else generateKey(url)
         if (kind != CaptureKind.PAGE && sessionChildKeys.contains(key)) return
+        if ((kind == CaptureKind.FILE || kind == CaptureKind.AUDIO) &&
+            ((sizeBytes != null && sizeBytes in 1L..299_999L) || tinyRejectedKeys.contains(key))
+        ) return
 
         val meta = pageMetadata[pageUrl]
         val resolvedTitle = meta?.first ?: mediaTitle ?: "Video from $host"

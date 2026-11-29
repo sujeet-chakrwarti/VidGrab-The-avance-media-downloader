@@ -91,6 +91,8 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
     // Optional multi-connection downloads for yt-dlp's own downloader.
     implementation("io.github.junkfood02.youtubedl-android:aria2c:0.18.1")
+    // FFmpeg + ffprobe runtime for yt-dlp SponsorBlock segment cuts and chapter embedding (§4.11).
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
     // FFmpeg and N_m3u8DL-RE are vendored as standalone binaries under
     // app/src/main/jniLibs/<abi>/ and invoked via ProcessBuilder.
     // Both share the same FFmpeg binary (N_m3u8DL-RE uses --ffmpeg-binary-path).

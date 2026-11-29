@@ -159,6 +159,7 @@ fun DetectedVideosScreen(
                 forceDirect = forceDirect,
                 maxRetries = 2,
                 multiAudioEnabled = settings.multiAudioTrackEnabled,
+                sponsorBlockEnabled = settings.sponsorBlockEnabled,
                 onRetry = { a, m -> sheetViewModel.setRetry(a, m) }
             )) {
                 is RouteResult.Fetched -> sheetViewModel.setResult(res.result.copy(headers = headers), null)

@@ -3,12 +3,18 @@ package com.videodownloader.app.data.engine
 import android.content.Context
 import android.util.Log
 import com.videodownloader.app.data.model.*
+import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+
+data class SponsorBlockDownloadOutcome(
+    val engineResult: EngineDownloadResult,
+    val sponsorBlockStatus: SponsorBlockStatus = SponsorBlockStatus.NONE,
+)
 
 /**
  * Wraps `io.github.junkfood02.youtubedl-android` (§2.1, §2.2).
@@ -23,6 +29,9 @@ class YtDlpEngine(private val appContext: Context) {
         if (!initialized) {
             try {
                 YoutubeDL.getInstance().init(appContext)
+                if (!FfmpegRemuxer.isX86Host()) {
+                    runCatching { FFmpeg.getInstance().init(appContext) }
+                }
                 initialized = true
             } catch (e: Exception) {
                 throw RuntimeException(
@@ -63,6 +72,12 @@ class YtDlpEngine(private val appContext: Context) {
             // Pick last JSON line in case warnings preceded JSON
             val jsonLine = rawOut.lines().lastOrNull { it.trim().startsWith("{") } ?: rawOut
             val infoJson = JSONObject(jsonLine)
+            val resultType = infoJson.optString("_type", "")
+            if (resultType.equals("playlist", ignoreCase = true) ||
+                resultType.equals("multi_video", ignoreCase = true)
+            ) {
+                return@withContext RouteResult.PlaylistDetected(url, headers)
+            }
             val formatsArr = infoJson.optJSONArray("formats")
             if (formatsArr == null || formatsArr.length() == 0) {
                 return@withContext RouteResult.EmptyFormatList
@@ -247,6 +262,127 @@ class YtDlpEngine(private val appContext: Context) {
         httpChunkSize = null,
         onProgress = onProgress,
     )
+
+    /**
+     * Executes YouTube download directly against video URL + format selector with SponsorBlock
+     * and chapter embedding flags (§4.11). Fails soft with UNAVAILABLE or retry without SB flags -> FAILED.
+     */
+    suspend fun downloadYoutubeWithSponsorBlock(
+        downloadId: String,
+        videoPageUrl: String,
+        formatSelector: String,
+        outputContainer: String,
+        headers: RequestHeaders,
+        outputDir: String,
+        threadCount: Int,
+        sbSpec: SponsorBlockFilterSpec,
+        includeChapters: Boolean,
+        onProgress: (percent: Int, speedBps: Long, etaSec: Long?) -> Unit,
+    ): SponsorBlockDownloadOutcome = withContext(Dispatchers.IO) {
+        suspend fun runOnce(applySb: Boolean, applyChapters: Boolean): Triple<Boolean, File?, String> {
+            return try {
+                ensureInitialized()
+                val dir = File(outputDir).apply { mkdirs() }
+                val outTemplate = File(dir, "sb_${downloadId}.%(ext)s").absolutePath
+                val req = YoutubeDLRequest(videoPageUrl).apply {
+                    addOption("-f", formatSelector)
+                    addOption("--merge-output-format", outputContainer)
+                    addOption("--no-playlist")
+                    addOption("--no-check-certificates")
+                    addOption("--concurrent-fragments", threadCount.coerceIn(1, 32).toString())
+                    addOption("-o", outTemplate)
+                    addOption("--continue")
+                    addOption("--no-part")
+                    if (applySb && sbSpec.removeIds.isNotEmpty()) {
+                        addOption("--sponsorblock-remove", sbSpec.removeIds.joinToString(","))
+                    }
+                    if (applySb && sbSpec.markIds.isNotEmpty()) {
+                        addOption("--sponsorblock-mark", sbSpec.markIds.joinToString(","))
+                    }
+                    if (applyChapters || (applySb && sbSpec.markIds.isNotEmpty())) {
+                        addOption("--embed-chapters")
+                    }
+                    headers.userAgent?.let { addOption("--user-agent", it) }
+                    headers.referer?.let { addOption("--referer", it) }
+                    headers.cookie?.let { addOption("--add-header", "Cookie:$it") }
+                    headers.origin?.let { addOption("--add-header", "Origin:$it") }
+                    headers.custom.forEach { h -> addOption("--add-header", "${h.key}:${h.value}") }
+                }
+
+                val resp = YoutubeDL.getInstance().execute(req, downloadId) { progress, etaInSeconds, line ->
+                    val pct = progress.toInt().coerceIn(0, 100)
+                    val speed = Regex("""at\s+(\d+(?:\.\d+)?)\s*(Ki?B|Mi?B|Gi?B)/s""", RegexOption.IGNORE_CASE)
+                        .find(line)?.let { m ->
+                            val v = m.groupValues[1].toDoubleOrNull() ?: 0.0
+                            when {
+                                m.groupValues[2].startsWith("G", true) -> (v * 1024 * 1024 * 1024).toLong()
+                                m.groupValues[2].startsWith("M", true) -> (v * 1024 * 1024).toLong()
+                                else -> (v * 1024).toLong()
+                            }
+                        } ?: 0L
+                    onProgress(pct, speed, etaInSeconds.takeIf { it > 0 })
+                }
+
+                val mergedLog = (resp.out.orEmpty() + "\n" + resp.err.orEmpty())
+                val produced = dir.listFiles { f ->
+                    f.isFile && f.name.startsWith("sb_${downloadId}") && f.length() > 0L
+                }?.maxByOrNull { it.lastModified() }
+
+                Triple(produced != null, produced, mergedLog)
+            } catch (e: Exception) {
+                Triple(false, null, e.message.orEmpty())
+            }
+        }
+
+        val hasSbWork = sbSpec.removeIds.isNotEmpty() || sbSpec.markIds.isNotEmpty()
+        val (ok, outFile, logText) = runOnce(applySb = hasSbWork, applyChapters = includeChapters)
+        val lowerLog = logText.lowercase()
+
+        if (ok && outFile != null) {
+            val sbStatus = when {
+                !hasSbWork -> SponsorBlockStatus.NONE
+                lowerLog.contains("sponsorblock") && (
+                    lowerLog.contains("unable to") ||
+                        lowerLog.contains("timed out") ||
+                        lowerLog.contains("connection") ||
+                        lowerLog.contains("http error") ||
+                        lowerLog.contains("sponsor.ajay.app")
+                    ) -> SponsorBlockStatus.UNAVAILABLE
+                lowerLog.contains("[sponsorblock]") && (
+                    lowerLog.contains("removing") ||
+                        lowerLog.contains("marking") ||
+                        lowerLog.contains("modifying")
+                    ) -> SponsorBlockStatus.APPLIED
+                else -> SponsorBlockStatus.NONE
+            }
+            return@withContext SponsorBlockDownloadOutcome(
+                EngineDownloadResult.Success(outFile.absolutePath),
+                sbStatus,
+            )
+        }
+
+        // §4.11: Fail soft — if SponsorBlock step failed, retry ONCE without SponsorBlock flags
+        if (hasSbWork) {
+            File(outputDir).listFiles { f -> f.isFile && f.name.startsWith("sb_${downloadId}") }
+                ?.forEach { runCatching { it.delete() } }
+            val (retryOk, retryFile, retryLog) = runOnce(applySb = false, applyChapters = includeChapters)
+            if (retryOk && retryFile != null) {
+                return@withContext SponsorBlockDownloadOutcome(
+                    EngineDownloadResult.Success(retryFile.absolutePath),
+                    SponsorBlockStatus.FAILED,
+                )
+            }
+            return@withContext SponsorBlockDownloadOutcome(
+                EngineDownloadResult.Failure(retryLog.ifBlank { "Download failed" }),
+                SponsorBlockStatus.NONE,
+            )
+        }
+
+        SponsorBlockDownloadOutcome(
+            EngineDownloadResult.Failure(logText.ifBlank { "Download failed" }),
+            SponsorBlockStatus.NONE,
+        )
+    }
 
     /** §2.1: yt-dlp's direct-URL downloader with `--http-chunk-size 10M` for NewPipe-extracted streams. */
     suspend fun downloadDirect(

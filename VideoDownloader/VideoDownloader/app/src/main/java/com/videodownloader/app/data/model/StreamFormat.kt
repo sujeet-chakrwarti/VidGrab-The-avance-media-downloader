@@ -74,7 +74,13 @@ data class FetchHandoff(
     val initialTab: String? = null, // "VIDEO" or "AUDIO"
     val preselectedStreamId: String? = null,
     val fromShare: Boolean = false,
+    val playlistSessionId: String? = null,
+    val playlistEntryId: String? = null,
+    val replaceDownloadId: String? = null,
+    val playlistTitle: String? = null,
 )
+
+const val PLAYLIST_CHOICE_STREAM_ID = "__playlist_choice__"
 
 @Serializable
 data class CustomHeader(val key: String, val value: String)
